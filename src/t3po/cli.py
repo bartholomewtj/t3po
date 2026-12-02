@@ -42,23 +42,39 @@ def _parse_items(raw: str) -> list[tuple[str, int]]:
     return out
 
 
+def _default_slot_title(hhmm: str, used: set[str]) -> str:
+    hh = int(hhmm.split(":", 1)[0])
+    if hh < 12:
+        cand = "Morning digest"
+    elif hh < 17:
+        cand = "Midday digest"
+    else:
+        cand = "Evening digest"
+    if cand in used:
+        return f"Digest {hhmm}"
+    used.add(cand)
+    return cand
+
+
 def _parse_digest_slots(raw: str | None) -> list[dict[str, str]] | None:
     if raw is None:
         return None
     cleaned = raw.strip()
     if not cleaned or cleaned.lower() == "none":
         return []
-    titles = ("Morning digest", "Midday digest", "Evening digest")
+    used_titles: set[str] = set()
     out: list[dict[str, str]] = []
-    for idx, part in enumerate(cleaned.split(","), 1):
+    idx = 0
+    for part in cleaned.split(","):
         tm = part.strip()
         if not tm:
             continue
+        idx += 1
+        custom_title = ""
         if "=" in tm:
-            tm, ttl = [x.strip() for x in tm.split("=", 1)]
-        else:
-            ttl = titles[idx - 1] if idx <= len(titles) else f"Digest {tm}"
+            tm, custom_title = [x.strip() for x in tm.split("=", 1)]
         tm_norm = normalize_hhmm(tm, field_name="digest slot")
+        ttl = custom_title or _default_slot_title(tm_norm, used_titles)
         out.append({"id": f"DG-{idx}", "time": tm_norm, "title": ttl})
     return out
 
@@ -97,7 +113,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--no-quiet-hours", action="store_true")
     p_init.add_argument("--quiet-from", default="22:00")
     p_init.add_argument("--quiet-until", default="07:00")
-    p_init.add_argument("--digest-slots", default=None, help="Comma-separated HH:MM list (or 'none'), e.g. '08:30,13:00,18:30'")
+    p_init.add_argument("--digest-slots", default=None, help="Comma-separated HH:MM (or HH:MM=Title) list, or 'none', e.g. '08:30,13:00,18:30'")
     p_init.add_argument("--health-time", default="07:30")
     p_init.add_argument("--concurrency-cap", type=int, default=2)
     p_init.add_argument("--force", action="store_true")
@@ -365,6 +381,8 @@ def main(argv: list[str] | None = None) -> int:
                 _print_json(res)
             else:
                 print(f"Initialized t3po workspace at {res['root']} (router: {res['router']})")
+                for w in res.get("warnings") or []:
+                    print(f"WARNING: {w}", file=sys.stderr)
             return 0
 
         if a.cmd == "sync":

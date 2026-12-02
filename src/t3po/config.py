@@ -121,6 +121,35 @@ def detect_local_tz_info() -> dict[str, str]:
     return {"label": tz_label, "offset": offset_str}
 
 
+def zoneinfo_available() -> bool:
+    """Return True if stdlib `zoneinfo` can load IANA zones in this interpreter."""
+    if ZoneInfo is None:
+        return False
+    try:
+        ZoneInfo("UTC")
+        return True
+    except ZoneInfoNotFoundError:
+        return False
+
+
+def timezone_warning(tz_spec: str | None) -> str:
+    """Return a user-facing warning if an explicit IANA timezone cannot be loaded (e.g. Windows python -I without tzdata)."""
+    spec = (tz_spec or "local").strip()
+    if not spec or spec.lower() == "local" or spec.upper() in ("UTC", "Z", "GMT") or _OFFSET_RE.match(spec):
+        return ""
+    if ZoneInfo is not None:
+        try:
+            ZoneInfo(spec)
+            return ""
+        except ZoneInfoNotFoundError:
+            pass
+    off = detect_local_tz_info()["offset"]
+    return (
+        f"IANA timezone {spec!r} could not be loaded (no system tzdata available under python -I); "
+        f"falling back to local offset ({off}). On Windows, use 'local' or an explicit UTC offset like '+10:00' or '-05:00'."
+    )
+
+
 def parse_timezone(tz_spec: str | None) -> dt.tzinfo:
     """Resolve 'local', an IANA timezone name, or a fixed UTC offset into a tzinfo.
 
@@ -217,6 +246,11 @@ def default_config(
         raise ValueError(f"invalid router slug: {router_slug!r}")
     if scheduler_mode not in ("os", "t3-only"):
         raise ValueError(f"scheduler_mode must be 'os' or 't3-only', got {scheduler_mode!r}")
+    if not quiet_hours_enabled:
+        if not (quiet_from or "").strip():
+            quiet_from = "22:00"
+        if not (quiet_until or "").strip():
+            quiet_until = "07:00"
     quiet_from = normalize_hhmm(quiet_from, field_name="quiet_from")
     quiet_until = normalize_hhmm(quiet_until, field_name="quiet_until")
     health_time = normalize_hhmm(health_time, field_name="health_time")

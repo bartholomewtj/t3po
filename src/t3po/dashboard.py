@@ -485,6 +485,8 @@ def build_model(
         "_alertKeys": alert_keys[:6],
         "decisions": _parse_pending_decisions(r),
         "tiles": tiles,
+        "routerName": cfg_router_name(cfg),
+        "systemUpdates": [_plain(x) for x in system_queued],
         "_settled": settled_names,
         "_systemQueue": system_queued,
         "_routerName": cfg_router_name(cfg),
@@ -744,6 +746,21 @@ def draw_full(d: dict[str, Any]) -> str:
         parts.append(_section("Bots", f"{len(tiles)} worker thread(s)", "".join(rows)))
     else:
         parts.append(_section("Bots", "0 workers", "<p class='t3po-decisions-empty'>No worker bots configured yet. Add one with `t3po add-bot`.</p>"))
+    sys_updates = d.get("systemUpdates") or []
+    if sys_updates:
+        recent_sys = list(reversed(sys_updates))
+        shown_sys, rest_sys = recent_sys[:FULL_POINTS], recent_sys[FULL_POINTS:]
+        more_sys = f"<li class='more' title='{e(chr(10).join(rest_sys), quote=True)}'>+{len(rest_sys)} more</li>" if rest_sys else ""
+        r_lbl = f"{d.get('routerName') or 't3po'} & system"
+        sys_row = (
+            "<div class='rows'>"
+            + _row_start(r_lbl, "new", f"{len(sys_updates)} queued", [])
+            + "<ul class='op'>"
+            + "".join(f"<li title='{e(x, quote=True)}'>{e(x)}</li>" for x in shown_sys)
+            + more_sys
+            + "</ul></div></div>"
+        )
+        parts.append(_section("System", f"{len(sys_updates)} digest notice(s)", sys_row))
     parts.append(_decisions_html(d))
     parts.append("</div>")
     return _page(d["title"], parts)

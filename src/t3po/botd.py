@@ -178,6 +178,10 @@ def parse_days(tok: str) -> tuple[int, ...] | None:
     t = tok.strip().lower()
     if t in ("daily", "everyday"):
         return None
+    if t in ("weekdays", "weekday"):
+        return (1, 2, 3, 4, 5)
+    if t in ("weekends", "weekend"):
+        return (0, 6)
     days: set[int] = set()
     for part in re.split(r"\s*,\s*", t):
         ends = [x.strip()[:3] for x in re.split(r"\s*[-–]\s*", part)]
@@ -226,9 +230,9 @@ def live_schedule(obj: dict[str, Any]) -> tuple[str, Any]:
         if not m:
             return "unverifiable", "fixed_time without readable timeOfDay"
         wd = obj.get("weekdays")
-        if wd is None:
+        if wd is None or (isinstance(wd, list) and len(wd) == 0):
             days = None
-        elif isinstance(wd, list) and wd and all(isinstance(x, int) and 0 <= x <= 6 for x in wd):
+        elif isinstance(wd, list) and all(isinstance(x, int) and 0 <= x <= 6 for x in wd):
             days = None if len(set(wd)) == 7 else tuple(sorted(set(wd)))
         else:
             return "unverifiable", "fixed_time weekdays in unknown shape"

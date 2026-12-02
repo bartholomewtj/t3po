@@ -5,40 +5,47 @@
 > **Core principles:**
 > 1. Detect machine facts yourself — never ask the user for facts `preflight` or T3 tools can read.
 > 2. Keep the user workspace **strictly separate** from this engine repo and **never `git init` the workspace**.
-> 3. Never hardcode model names — always inspect `orchestrator_capabilities` and let the user pick.
-> 4. **Never print, paste, or log webhook URLs or secret values** in chat, memory, or bus messages. Pipe them directly into `secret set-wake --stdin`.
+> 3. Never hardcode model names — always inspect `orchestrator_capabilities` (filtering out disabled providers) and let the user pick.
+> 4. **Never print, paste, or log webhook URLs or secret values** in chat, memory, or bus messages. Pipe them single-quoted via stdin into `secret set-wake --stdin`.
+
+> **Note on deferred T3 tools:** `t3_environment_read`, `t3_project_list`, `t3_project_create`, `t3_thread_launch`, `t3_thread_wait`, `t3_thread_read`, `t3_thread_list`, `schedule_task`, `html_preview`, and `html_render` may be deferred in your host. Use `tool_search` to load their schemas and `tool_call` to invoke them if not directly declared.
 
 ---
 
 ## Phase 0 — Automated Preflight (silent; run before asking questions)
 
-1. Confirm you have this repo cloned locally (recommended path: `~/.t3po/engine`). Record its absolute path as `<ENGINE>`. Use `python3` on macOS/Linux and `python` on Windows (`<PY>` below).
+1. Confirm you have this repo cloned locally (recommended path: `~/.t3po/engine`). Resolve its **absolute path** and record it as `<ENGINE>` (never leave an unexpanded `~` inside quotes). Pick `<PY>`: `python` on Windows, `python3` on macOS/Linux (or the exact Python 3.10+ interpreter path if the system default `python3` is older than 3.10).
 2. Run the environment preflight check:
    ```bash
    <PY> -I "<ENGINE>/t3po_cli.py" preflight --json
    ```
-   Verify:
-   - `pythonOk` is `true` (Python >= 3.10). If not, stop and tell the user how to install Python 3.10+ before continuing.
-   - Note `platform.platform`, `localTimezone`, `t3DbFound`, `t3DbPath`, and `defaultSecretsDir`.
-3. Call `orchestrator_capabilities` once to list the providers and models enabled in the user's T3 Code instance.
-4. Call `t3_thread_list` (limit 5) to detect the user's `environmentId` (from any returned thread link `https://app.t3.codes/threads/<envId>/...`). Save `<ENV_ID>` (or empty string if unavailable).
-5. Check which mail MCP tools exist in this session (e.g., `mcp__claude_ai_Gmail__*`, `mcp__google-gmail__*`, `mcp__gmail__*`, or none) so you can pre-select the right default if the user wants the `emails` bot.
+   Verify and handle edge cases before proceeding:
+   - **`pythonOk` must be `true`** (Python >= 3.10). If `false`, stop and tell the user how to install Python 3.10+ (or pass the path to an installed Python 3.10+ binary).
+   - Record `platform.platform`, `platform.t3_running`, `localTimezone`, `zoneinfoAvailable`, `suggestedOwner`, `defaultWorkspace` (already resolved to an absolute path), `t3DbFound`, `t3DbPath`, `defaultSecretsDir`, and `workspaceExists`.
+   - **If `workspaceExists` is `true`:** **do NOT run `init --force`** (that overwrites `POLICY.md`, `memory.md`, and task files). Ask the user whether they want to upgrade (`<CLI> upgrade`), add a bot (`BOT-BUILDER.md`), or install into a fresh workspace folder.
+   - **If `t3DbFound` is `false`:** ask if T3 Code uses a custom data directory and pass `--t3-db "<path>"` on CLI commands (or confirm T3 Code is installed and has been opened at least once).
+   - **If `zoneinfoAvailable` is `false`** (typical on Windows under `python -I` without `tzdata`): keep `local` or use an explicit UTC offset (e.g., `+10:00`, `-05:00`) rather than an IANA name like `America/New_York`.
+3. Call `orchestrator_capabilities` once:
+   - **Filter out disabled providers** (skip entries where `canRunChildTask` is `false` or constraints note the provider is disabled). Record each enabled provider's `providerInstanceId` (used as `instanceId` in `modelSelection` / `defaultModelSelection`) and its selectable models.
+   - **Check `runtimeMode`:** if this thread is in `approval-required`, warn the user to switch the thread to **`auto`** or **`full-access`** before Phase 3 (launched bot threads cannot exceed the parent thread's mode, and `approval-required` stalls initial wiring and unattended wakes). Also confirm **T3 Connect** is enabled in T3 Code (required for `schedule_task(type="webhook")` to return a `webhookUrl`).
+4. Detect `<ENV_ID>` directly via **`t3_environment_read`** (returns `{"environmentId": "..."}`). Only if `t3_environment_read` is unavailable, fall back to `t3_thread_list(limit: 5, allProjects: true)` and extract `<envId>` from `t3-thread://v2/<envId>/<threadId>` (or leave empty string).
+5. Check which mail MCP integration is available in this session — check both direct tool names (`mcp__claude_ai_Gmail__*` → `claude_ai_gmail`, `mcp__google-gmail__*` → `google_gmail`, `mcp__gmail__*` → `local_gmail`) and lazy MCP server catalogs (e.g., `google-gmail` → `google_gmail`), or `none` — so you can pre-select the right default if the user wants the `emails` bot.
 
 ---
 
 ## Phase 1 — Interactive Setup Questionnaire (3 crisp parts)
 
-Use **T3 question cards** (`ask_question` / `AskUserQuestion`, max 4 questions per card, recommended option first) when available; otherwise ask as short numbered rounds with recommended defaults clearly marked so the user can reply quickly.
+Use **T3 question cards** (`ask_question` / `AskUserQuestion`, max 4 questions per card, recommended option first) for multiple-choice questions; ask open-ended free-text values (like an email address, or owner name if `suggestedOwner` is empty) directly in plain chat or offer `preflight`'s detected suggestion as Option 1 `(Recommended)` so the user can accept in one click or type `Other`.
 
 ### Part 1: Workspace & Schedule
 Ask these together:
-1. **Your name & workspace folder**
-   - What name should `t3po` use for you in policy and digests (e.g. your first name)?
-   - Where should your private non-git bots workspace live? *(Recommended: `~/t3po-bots`)*
+1. **Owner name & workspace folder**
+   - **Your name** (shown in policy and digests): offer `preflight.suggestedOwner` as `(Recommended)` if detected, or ask in a 1-line chat prompt if empty.
+   - **Private non-git workspace folder:** offer `<defaultWorkspace>` (from `preflight --json`, e.g., `~/t3po-bots` resolved to its absolute path) as `(Recommended)`, plus `Other` for a custom folder.
 2. **Timezone & quiet hours**
-   - Use detected system timezone (`local`, currently `<localTimezone.label> <localTimezone.offset>`) and quiet hours **`22:00`–`07:00`** (urgent alerts and `<24h` decision deadlines still get through)? *(Options: Recommended `local` + `22:00–07:00` / No quiet hours / Custom timezone & hours)*
+   - Use detected system timezone (`local`, currently `<localTimezone.label> <localTimezone.offset>`) and quiet hours **`22:00`–`07:00`** (urgent alerts and `<24h` decision deadlines still get through)? *(Options: **Recommended `local` + `22:00–07:00`** / No quiet hours / Custom timezone & hours — if `zoneinfoAvailable` is `false`, recommend `local` or an explicit UTC offset like `-05:00` or `+10:00`)*
 3. **Digest schedule**
-   - When should `t3po` compile lean HTML digests (silent at 0 tokens whenever nothing is new)? *(Options: **3× daily: 08:30, 13:00, 18:30 (Recommended)** / Morning only: 08:30 / Morning & evening: 08:30, 18:30 / Custom)*
+   - When should `t3po` compile lean HTML digests (silent at 0 tokens whenever nothing is new)? *(Options: **3× daily: 08:30, 13:00, 18:30 (Recommended)** / Morning only: 08:30 / Morning & evening: 08:30, 18:30 / Custom — titles auto-label Morning/Midday/Evening by hour, or use `HH:MM=Title`)*
 4. **Background scheduling mode**
    - How should `dispatch` (every 2 min) and zero-token gates (`health-gate`, `digest-gate`, `dashboard`) run?
    - Options:
@@ -52,9 +59,9 @@ Ask these together:
 6. **Auto-settling quiet worker threads**
    - Should `t3po` automatically settle idle worker threads (after 5 min idle) when nothing in them waits for you? (`t3po`'s own router thread is never auto-settled.) *(Options: **Yes, auto-settle quiet worker threads (Recommended)** / No, leave threads open)*
 7. **Router model (`t3po`)**
-   - Present 2–4 real models from `orchestrator_capabilities` (put a strong reasoning model first as Recommended). Never invent model names not returned by `orchestrator_capabilities`.
+   - Present 2–4 real enabled models from `orchestrator_capabilities` (put a strong reasoning model first as `(Recommended)`). Never invent model names not returned by `orchestrator_capabilities`.
 8. **Default worker bot model**
-   - Present 2–4 real models from `orchestrator_capabilities` (put a fast, capable workhorse model first as Recommended). Note that any bot's model can be changed freely anytime.
+   - Present 2–4 real enabled models from `orchestrator_capabilities` (put a fast, capable workhorse model first as `(Recommended)`). Note that any bot's model can be changed freely anytime.
 
 ### Part 3: Choose Your Starter Bots
 9. **Which bots do you want to set up now?** *(Multi-select)*
@@ -63,16 +70,18 @@ Ask these together:
    - **Router only (`t3po`) for now** — stand up the Chief-of-Staff router first and add workers later anytime.
 
 #### If `emails` was selected — Emails Mini-Interview:
-Ask:
-1. **Target email address** (single primary mailbox to triage).
+1. **Target email address** — ask in chat for the single primary mailbox to triage (unless already known).
 2. **Mail MCP connector** — show the connector detected in Phase 0 as `(Recommended)`:
    - `claude_ai_gmail` (`claude.ai` Gmail connector)
    - `google_gmail` (Google Workspace `google-gmail` MCP)
    - `local_gmail` (local `gmail` / `workspace-mcp` server)
-   - `custom` (ask for their MCP tool prefix, e.g. `mcp__outlook__`)
-   - `none` (no mail MCP connected yet — scaffold `emails` in **`paused`** state with setup instructions so they can connect a mail MCP and enable it later)
-3. **Triage rules & drafts** — should `emails` follow standard triage (label & archive newsletters/receipts, star action items/bills/upcoming dates, escalate security/money/24h deadlines as urgent) and keep drafts off unless explicitly asked? *(Options: **Standard triage + drafts only on ask (Recommended)** / Standard triage + never create drafts / Custom triage rules)*
-4. **Schedule** — *(Options: **Weekdays 08:15 (Recommended)** / Daily 08:15 / On-demand only via `W-WAKE` / Custom)*
+   - `custom` (ask for their MCP tool prefix, e.g. `mcp__outlook__` — required when `custom` is selected)
+   - `none` (no mail MCP connected yet — scaffolds `emails` in **`paused`** state with `EM-1.md` paused; still wires its T3 project, thread, and `W-WAKE` so `doctor` stays green until they connect a mail MCP later)
+3. **Triage rules & drafts** — should `emails` follow standard triage (label & archive newsletters/receipts, star action items/bills/upcoming dates, escalate security/money/24h deadlines as urgent) and keep drafts off unless explicitly asked?
+   - **Standard triage + drafts only on ask (Recommended)** → pass **`--allow-drafts`** to `add-bot` (keeps send/reply/forward/trash/spam hard-denied; allows creating drafts only when explicitly asked)
+   - **Standard triage + never create drafts** → **omit `--allow-drafts`** (hard-denies `*draft*` in `.claude/settings.json`)
+   - **Custom triage rules** (ask for rules and whether drafts-on-ask is allowed)
+4. **Schedule** — *(Options: **Weekdays 08:15 (`fixed_time 08:15 Mon-Fri`, Recommended)** / Daily 08:15 (`fixed_time 08:15 daily`) / Every 4 hours (`interval 4h`) / On-demand only via `W-WAKE` (`none`) / Custom)*
 
 #### If Custom Bot(s) were selected:
 Run the **4-question Custom Bot interview** from [`BOT-BUILDER.md`](BOT-BUILDER.md#step-1--4-question-bot-interview) for each custom bot they want now.
@@ -82,9 +91,10 @@ Run the **4-question Custom Bot interview** from [`BOT-BUILDER.md`](BOT-BUILDER.
 ## Phase 2 — Confirm Summary Before Mutating
 
 Present a concise summary table of:
-- Workspace path (`<WORKSPACE>`) and secrets path (`~/.t3po/secrets/`)
+- Workspace path (resolved absolute path) and secrets path (`~/.t3po/secrets/`)
 - Owner name, timezone, quiet hours, digest slots, scheduler mode (`os` or `t3-only`)
 - Safety settings (shadow default, auto-settle, hard limits)
+- Prerequisites verified: T3 Connect enabled & thread runtime mode (`auto` / `full-access`)
 - Bots to create (Router `t3po` + selected workers, each with model, schedule, and MCP/status)
 
 Ask the user: **"Look right — ready for me to scaffold and wire everything?"** Wait for their yes before creating projects, threads, or OS scheduler jobs.
@@ -94,9 +104,10 @@ Ask the user: **"Look right — ready for me to scaffold and wire everything?"**
 ## Phase 3 — Automated Scaffolding & T3 Wiring
 
 ### 3.1 Initialize the workspace
+Run `init --json` and omit `--quiet-from` / `--quiet-until` when passing `--no-quiet-hours`:
 ```bash
 <PY> -I "<ENGINE>/t3po_cli.py" init \
-  --root "<WORKSPACE>" \
+  --root "<CHOSEN_WORKSPACE>" \
   --owner "<OWNER_NAME>" \
   --router-name "t3po" \
   --router-slug "router" \
@@ -104,10 +115,13 @@ Ask the user: **"Look right — ready for me to scaffold and wire everything?"**
   --scheduler-mode "<os|t3-only>" \
   --t3-env-id "<ENV_ID>" \
   --digest-slots "<08:30,13:00,18:30>" \
-  --quiet-from "<22:00>" --quiet-until "<07:00>" \
-  [--no-shadow-default] [--no-auto-settle] [--no-quiet-hours]
+  [--quiet-from "<22:00>" --quiet-until "<07:00>" | --no-quiet-hours] \
+  [--no-shadow-default] [--no-auto-settle] \
+  --json
 ```
-From this point on, invoke everything through `<WORKSPACE>/bin/t3po.py`! Let `<CLI>` = `<PY> -I "<WORKSPACE>/bin/t3po.py"`.
+- **Set `<WORKSPACE>` to the exact resolved absolute path in `res["root"]`** returned by `init --json` (never leave a literal `~` inside quotes — quotes suppress tilde expansion on all OSes).
+- Surface any `res["warnings"]` (e.g., Windows IANA fallback notice) to the user.
+- From this point on, invoke everything through `<WORKSPACE>/bin/t3po.py`! Let `<CLI>` = `<PY> -I "<WORKSPACE>/bin/t3po.py"`.
 
 If the user customized hard limits or standing approvals, edit `<WORKSPACE>/config.json` (`policy.hard_limits` / `policy.standing_approvals`) and `<WORKSPACE>/POLICY.md` to match.
 
@@ -120,39 +134,43 @@ If the user customized hard limits or standing approvals, edit `<WORKSPACE>/conf
     [--custom-mcp-prefix "<PREFIX>"] \
     [--triage-rules "<RULES>"] \
     [--allow-drafts] \
-    --schedule "<fixed_time 08:15 Mon-Fri|none>" \
-    --model "<WORKER_MODEL>"
+    --schedule "<fixed_time 08:15 Mon-Fri|fixed_time 08:15 daily|interval 4h|none>" \
+    --model "<MODEL_LABEL>"
   ```
+  *(Pass `--allow-drafts` if the user chose "Standard triage + drafts only on ask (Recommended)"; omit it if they chose "never create drafts". Valid `--schedule` formats: `fixed_time HH:MM Mon-Fri|weekdays|daily`, `interval 4h`, or `none`.)*
 - **For each custom bot:** run `<CLI> add-bot --slug <slug> --name "<Name>" --blueprint custom ...` per [`BOT-BUILDER.md`](BOT-BUILDER.md).
 
 ### 3.3 Create dedicated T3 Projects
-For **each** bot (router first, then each worker):
+Call `t3_project_list` first (so on a partial re-run you reuse any already-registered project whose `workspaceRoot` matches `<WORKSPACE>/<slug>` instead of colliding).
+
+Then for **each** bot (router first, then each worker — including a `paused` `emails` bot):
 1. Read `<WORKSPACE>/<slug>/t3.json` for its `scripts` array (each entry already includes `id`, `name`, `command`, `icon`, `runOnWorktreeCreate`).
-2. Call `t3_project_create`:
+2. Call `t3_project_create` (unless already registered):
    - `title`: `"t3po (Router)"` for router, `"Bot: <Name>"` for workers
-   - `workspaceRoot`: `"<WORKSPACE>/<slug>"`
-   - `defaultModelSelection`: user's selected `{instanceId, model, options?}`
+   - `workspaceRoot`: `"<WORKSPACE>/<slug>"` (resolved absolute path!)
+   - `defaultModelSelection`: object `{"instanceId": "<providerInstanceId>", "model": "<model>", "options": ...}` from `orchestrator_capabilities`
    - `scripts`: the `scripts` array from `<WORKSPACE>/<slug>/t3.json`
-3. Record each returned `projectId`:
+3. Record each `projectId`:
    ```bash
-   <CLI> wire-bot --slug <slug> --project-id "<PROJECT_ID>" --model "<provider/model>"
+   <CLI> wire-bot --slug <slug> --project-id "<PROJECT_ID>" --model "<MODEL_LABEL>"
    ```
 
 ### 3.4 Launch each bot's permanent thread & wire `W-WAKE`
-Launch the **router (`router`)** first and wait for its setup turn to finish, then launch each worker bot **one at a time** (waiting for each to finish before the next), using `t3_thread_launch`:
+Launch the **router (`router`)** first and wait for its setup turn to finish, then launch each worker bot **one at a time** (including a `paused` `emails` bot — its `EM-1.md` is `paused` so Step 4 skips `EM-1` while still wiring `W-WAKE`), using `t3_thread_launch`:
 - `projectId`: the bot's own `<PROJECT_ID>` (never launch a worker in the router's project!)
-- `title`: `"t3po"` for router, `"<Name>"` for workers
-- `modelSelection`: user's chosen provider/model
+- `title`: `"t3po"` for router, `"<Name>"` for workers *(required)*
+- `modelSelection`: object `{"instanceId": "<providerInstanceId>", "model": "<model>", "options": ...}` *(same object shape as `defaultModelSelection`, NOT a bare string)*
 - Omit `runtimeMode` so each bot inherits your current mode cleanly (or pass a mode not exceeding your own).
-- `message`: use the launch prompt below (filling `<Name>`, `<slug>`, `<WORKSPACE>`, `<OWNER_NAME>`, `<freshSession: false for router | true for workers>`):
+- Record the returned `threadId` and `link` verbatim!
+- `message`: use the launch prompt below (substituting **every** placeholder: `<Name>`, `<slug>`, `<WORKSPACE>` as an absolute path, `<PY>`, `<OWNER_NAME>`, `<freshSession: false for router | true for workers>`):
 
 ```text
 You are **<Name>** (`<slug>`), running in your dedicated T3 Project `<WORKSPACE>/<slug>`.
-This is your initial setup launch (software prompt, not <OWNER_NAME>, no approval).
+This is your one-time initial workspace bootstrap authorized by <OWNER_NAME> during t3po setup. Normal Day-2 policy (`POLICY.md`) and write rules (`AGENTS.md`) govern every run after this turn; for this initial setup turn only, you are explicitly authorized to create your T3 scheduled tasks, store your W-WAKE webhook URL via `secret set-wake --stdin`, and record task IDs via `wire-bot`.
 
 1. Read `AGENTS.md`, `CONTEXT.md`, `instructions.md`, `../shared/FRAMEWORK.md`, and `../POLICY.md`.
 2. Create your `W-WAKE` webhook task using `schedule_task`:
-   - title: "W-WAKE <Name> wake"
+   - title: copy `- **title:**` verbatim from `tasks/W-WAKE.md` (e.g., `"W-WAKE <Name> wake"`)
    - bindToCurrentThread: true
    - freshSession: <false for router | true for workers>
    - schedule: {
@@ -162,15 +180,22 @@ This is your initial setup launch (software prompt, not <OWNER_NAME>, no approva
        "maxDeliveryAgeMinutes": 10
      }
    - prompt: copy the exact fenced text inside `## Prompt` of `tasks/W-WAKE.md` verbatim.
-3. Save the returned `webhookUrl` directly into your secret store WITHOUT printing or logging it anywhere:
-   pipe it via stdin to `<PY> -I "<WORKSPACE>/bin/t3po.py" secret set-wake --bot <slug> --stdin`.
-4. For every other file in `tasks/*.md` whose header says `status: active`, create the matching T3 scheduled task (`bindToCurrentThread: true`, `freshSession: true` for workers / `false` for router) using its exact title, schedule, and `## Prompt` text.
-5. Record your thread ID and all created `scheduledTaskId` values:
-   `<PY> -I "<WORKSPACE>/bin/t3po.py" wire-bot --slug <slug> --thread-id "<your thread id>" --wwake-task-id "<W-WAKE id>" [--task-id CODE=ID ...]`
+3. Save the returned `webhookUrl` directly into your secret store WITHOUT printing or logging it anywhere (always single-quote the URL):
+   - Windows (PowerShell): `'https://...' | <PY> -I "<WORKSPACE>/bin/t3po.py" secret set-wake --bot <slug> --stdin`
+   - macOS / Linux (Bash/Zsh): `printf '%s' 'https://...' | <PY> -I "<WORKSPACE>/bin/t3po.py" secret set-wake --bot <slug> --stdin`
+   *(Note: `schedule_task` returns `webhookUrl` only once on creation and requires T3 Connect. If `webhookUrl` was missing or piping failed, report the failure without printing any URL; to recover, delete & recreate `W-WAKE` or have <OWNER_NAME> copy the URL from T3 Settings.)*
+4. For every other file in `tasks/*.md` whose header says `status: active` (skip `status: paused` and `status: retired`), create the matching T3 scheduled task (`bindToCurrentThread: true`, `freshSession: true` for workers / `false` for router) copying its exact `- **title:**`, schedule, and `## Prompt` text verbatim.
+5. Record all created `scheduledTaskId` values (the setup parent will record your `threadId`):
+   `<PY> -I "<WORKSPACE>/bin/t3po.py" wire-bot --slug <slug> --wwake-task-id "<W-WAKE id>" [--task-id CODE=ID ...]`
 6. Confirm in 2 concise lines (never printing any webhook URL). If you are a worker bot, also send `router` a `ready` message via `<PY> -I "<WORKSPACE>/bin/t3po.py" bus send --from <slug> --to router --kind fyi --wake digest --slug ready --headline "<Name> initialized and wired"`.
 ```
 
-Wait for each launched thread to complete its setup turn (or check via `t3_thread_read`).
+After each `t3_thread_launch`:
+1. Wait for the launched thread's setup turn to finish with **`t3_thread_wait(threadId: "<THREAD_ID>")`** (inspect with `t3_thread_read` only if you need to check an error).
+2. Immediately record the exact T3 `threadId` returned by `t3_thread_launch` from the parent setup agent (never ask the child to guess its thread ID):
+   ```bash
+   <CLI> wire-bot --slug <slug> --thread-id "<THREAD_ID>"
+   ```
 
 ### 3.5 Install OS background scheduler (only when `scheduler.mode == "os"`)
 1. Preview the exact jobs first:
@@ -195,14 +220,14 @@ Wait for each launched thread to complete its setup turn (or check via `t3_threa
    <CLI> dispatch --dry-run
    ```
    Resolve any drift or missing secret before finishing.
-2. Seed a clean welcome digest entry and render the live dashboard:
+2. Seed a clean welcome digest entry (renders under **System** in `dashboard.html` and queues for the first digest) and render the live dashboard:
    ```bash
    <CLI> bus send --from router --to router --kind fyi --wake digest --slug setup-complete --headline "t3po fleet initialized" --body "Initial setup completed cleanly."
    <CLI> dashboard --title "t3po dashboard"
    ```
-3. Check `<WORKSPACE>/router/state/dashboard.html` with `html_preview` and display it to the user with `html_render`.
+3. Check `<WORKSPACE>/router/state/dashboard.html` with `html_preview(path: "<WORKSPACE>/router/state/dashboard.html")`, then display it inline with `html_render(path: "<WORKSPACE>/router/state/dashboard.html", title: "t3po dashboard", height: <min(max(contentHeight, 80), 2000)>)`.
 4. Close with a concise handoff message containing:
-   - Clickable link to the new **`t3po`** router thread (and each worker thread)
+   - Each new bot thread's exact `link` returned by `t3_thread_launch`, verbatim (`t3po` router + each worker)
    - Path to `<WORKSPACE>` and `<WORKSPACE>/POLICY.md` (where they can edit rules anytime)
    - Reminder that new worker bots start in shadow mode (if enabled) and how to add more bots later (*"Just ask `t3po`: add a bot for ..."*)
    - Emergency pause instruction (`<WORKSPACE>/router/state/dispatch.disabled`).

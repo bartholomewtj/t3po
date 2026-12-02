@@ -12,6 +12,11 @@ Works with **any model provider inside T3 Code** (Claude Code, Codex, Antigravit
 
 ## Install in 3 minutes (point your agent at `t3po`)
 
+**Prerequisites:**
+- **Python 3.10+** (stdlib only — no `pip install` required)
+- **T3 Code** with **T3 Connect enabled** (required so `schedule_task` returns `W-WAKE` webhook URLs)
+- Start setup from a thread in **`auto`** or **`full-access`** runtime mode (avoid `approval-required`, which pauses initial bot wiring and unattended wakes)
+
 You don't have to hand-edit config files. Open any thread in **T3 Code** and paste this prompt:
 
 ```text
@@ -97,7 +102,7 @@ Create an empty file at `<workspace>/router/state/dispatch.disabled` to pause al
 
 ## Manual CLI quickstart (optional)
 
-If you prefer setting up manually instead of using your agent (use `python` on Windows, `python3` on macOS/Linux):
+If you prefer setting up manually instead of using your agent (use `python` on Windows, `python3` on macOS/Linux; in Windows `cmd.exe` replace `~` with `%USERPROFILE%`):
 
 ```bash
 git clone https://github.com/bartholomewtj/t3po.git ~/.t3po/engine
@@ -107,6 +112,8 @@ python3 -I ~/t3po-bots/bin/t3po.py add-bot --slug emails --name "Emails" --bluep
 python3 -I ~/t3po-bots/bin/t3po.py scheduler plan --dry-run
 python3 -I ~/t3po-bots/bin/t3po.py doctor
 ```
+
+> Note: `doctor` exits `1` until each bot's T3 Project, thread (`wire-bot --thread-id`), and `W-WAKE` webhook secret (`secret set-wake --stdin`) are wired (see [`SETUP.md`](SETUP.md) Phase 3).
 
 You can also install the CLI into an environment with `pip install -e ~/.t3po/engine` (still zero external dependencies).
 

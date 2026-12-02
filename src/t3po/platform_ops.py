@@ -315,13 +315,15 @@ def _harden_permissions(path: Path, *, is_dir: bool = False) -> None:
     user = os.environ.get("USERNAME")
     if not user:
         return
+    domain = os.environ.get("USERDOMAIN")
+    principal = f"{domain}\\{user}" if domain else user
     icacls = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "icacls.exe"
     if not icacls.is_file():
         return
     perm = "(OI)(CI)F" if is_dir else "F"
     try:
         subprocess.run(
-            [str(icacls), str(path), "/inheritance:r", "/grant:r", f"{user}:{perm}"],
+            [str(icacls), str(path), "/inheritance:r", "/grant:r", f"{principal}:{perm}"],
             capture_output=True,
             timeout=10,
             creationflags=0x08000000,

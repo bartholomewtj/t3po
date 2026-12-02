@@ -377,6 +377,84 @@ class ReviewRegressionTests(unittest.TestCase):
             scaffold.sync_workspace(missing)
         self.assertFalse(missing.exists())
 
+    def test_r3_cold_start_onboarding_fixes(self) -> None:
+        from unittest import mock
+        from t3po import cli as t3po_cli
+        from t3po.config import default_config, timezone_warning
+
+        # 1. Time-of-day digest slot labeling ("08:30,18:30" -> Morning + Evening, NOT Midday)
+        slots2 = t3po_cli._parse_digest_slots("08:30,18:30")
+        assert slots2 is not None
+        self.assertEqual([s["title"] for s in slots2], ["Morning digest", "Evening digest"])
+        slots_dup = t3po_cli._parse_digest_slots("08:00,10:30")
+        assert slots_dup is not None
+        self.assertEqual([s["title"] for s in slots_dup], ["Morning digest", "Digest 10:30"])
+        slots_custom = t3po_cli._parse_digest_slots("08:30=AM,18:30=PM")
+        assert slots_custom is not None
+        self.assertEqual([s["title"] for s in slots_custom], ["AM", "PM"])
+
+        # 2. --no-quiet-hours with empty quiet_from/quiet_until must NOT crash
+        cfg_nq = default_config(quiet_hours_enabled=False, quiet_from="", quiet_until="")
+        self.assertFalse(cfg_nq["admission"]["quiet_hours_enabled"])
+        self.assertEqual(cfg_nq["admission"]["quiet_from"], "22:00")
+        self.assertEqual(cfg_nq["admission"]["quiet_until"], "07:00")
+
+        # 3. Preflight exposes suggestedOwner, defaultWorkspace, zoneinfoAvailable; timezone_warning catches missing tzdata
+        pre = scaffold.run_preflight(self.root)
+        self.assertIn("suggestedOwner", pre)
+        self.assertIn("defaultWorkspace", pre)
+        self.assertIn("zoneinfoAvailable", pre)
+        self.assertEqual(timezone_warning("local"), "")
+        self.assertEqual(timezone_warning("UTC"), "")
+        self.assertEqual(timezone_warning("+10:00"), "")
+        self.assertIn("could not be loaded", timezone_warning("Mars/Olympus_Mons"))
+
+        # 4. parse_days accepts weekdays/weekends; live_schedule accepts empty weekdays: [] as daily
+        self.assertEqual(botd.parse_days("weekdays"), (1, 2, 3, 4, 5))
+        self.assertEqual(botd.parse_days("weekends"), (0, 6))
+        self.assertEqual(
+            botd.parse_schedule_spec("fixed_time 08:15 weekdays"),
+            {"type": "fixed_time", "time": "08:15", "days": (1, 2, 3, 4, 5)},
+        )
+        self.assertEqual(
+            botd.live_schedule({"type": "fixed_time", "timeOfDay": "08:15", "weekdays": []}),
+            ("ok", {"type": "fixed_time", "time": "08:15", "days": None}),
+        )
+
+        # 5. Full dashboard renders queued router/system digest notices (Phase 4 welcome item)
+        scaffold.init_workspace(
+            self.root, owner_name="Alex", timezone="UTC", scheduler_mode="t3-only",
+            digest_slots=[], t3_db_path=str(self.t3_db),
+        )
+        create_fixture_t3_db(self.t3_db, threads=[])
+        fw = (self.root / "shared" / "FRAMEWORK.md").read_text(encoding="utf-8")
+        self.assertIn("none (disabled)", fw)
+        self.assertNotIn("08:30, 13:00, 18:30", fw)
+        rt1 = (self.root / "router" / "tasks" / "RT-1.md").read_text(encoding="utf-8")
+        self.assertNotIn("Ack the triggering `RT-1` gate row", rt1)
+
+        bus.send_message(
+            from_bot="router", to_bot="router", slug="setup-complete", kind="fyi", wake="digest",
+            headline="t3po fleet initialized", root=self.root,
+        )
+        d1 = dashboard.render_dashboard(self.root, title="t3po dashboard", view="full", status_data={"dbConnected": True, "bots": [], "threadStatus": {}})
+        self.assertEqual(d1["exitCode"], 0)
+        html_txt = (self.root / "router" / "state" / "dashboard.html").read_text(encoding="utf-8")
+        self.assertIn("t3po fleet initialized", html_txt)
+        self.assertIn("t3po &amp; system", html_txt)
+
+        # 6. Non-default interpreter path preserved in _short_cli (e.g. Homebrew python3.12 vs /usr/bin/python3)
+        with mock.patch("shutil.which", return_value="/usr/bin/python3"):
+            sc_cmd = scaffold._short_cli(self.root, {"python_path": "/opt/homebrew/bin/python3.12"})
+            self.assertTrue(sc_cmd.startswith("/opt/homebrew/bin/python3.12 -I "))
+
+        # 7. Paused emails CONTEXT.md reminds about EM-1 task wiring & Windows PS uses USERDOMAIN\USERNAME
+        scaffold.add_bot(self.root, slug="emails", name="Emails", blueprint="emails", mcp_provider="none")
+        ctx_txt = (self.root / "emails" / "CONTEXT.md").read_text(encoding="utf-8")
+        self.assertIn("--task-id EM-1=", ctx_txt)
+        ps = scheduler.render_windows_ps(self.root, load_config(self.root), action="install")
+        self.assertIn("$env:USERDOMAIN", ps)
+
 
 if __name__ == "__main__":
     unittest.main()

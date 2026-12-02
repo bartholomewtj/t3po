@@ -14,7 +14,7 @@ Keep it brief (one T3 question card or 4 numbered questions):
    - What sources, URLs, folders, or MCP servers does this bot read?
    - Which MCP tool prefixes (if any) must be **hard-denied** in `.claude/settings.json` (e.g., `*send*`, `*delete*`, `*deploy*`, unrelated MCPs)?
 3. **Schedule & tracker**
-   - Should it run on a schedule (e.g. `fixed_time 09:00 Mon-Fri`, `fixed_time 08:00 daily`, `interval 4h`), or on-demand via `W-WAKE` only?
+   - Should it run on a schedule (`fixed_time 09:00 Mon-Fri`, `fixed_time 09:00 weekdays`, `fixed_time 08:00 daily`, `interval 4h`), or on-demand via `W-WAKE` only (`none`)?
    - Does it track a list/table of items (jobs, links, checks, issues)? If yes, enable `--use-tracker` to scaffold `state/tracker.md` + a Ledger HTML tracker renderer.
 4. **Boundaries & shadow mode**
    - **Not my job:** what must it refuse or hand back to `t3po`?
@@ -27,7 +27,7 @@ Keep it brief (one T3 question card or 4 numbered questions):
 
 ## Step 2 — Scaffold the Bot
 
-Let `<CLI>` = `python3 -I "<WORKSPACE>/bin/t3po.py"` (on Windows: `python -I "<WORKSPACE>/bin/t3po.py"`).
+Let `<WORKSPACE>` be the resolved **absolute** workspace path (never a literal `~` inside quotes), `<PY>` be `python` on Windows or `python3` on macOS/Linux (or the exact interpreter in `config.json`), and `<CLI>` = `<PY> -I "<WORKSPACE>/bin/t3po.py"`.
 
 ### Custom bot
 ```bash
@@ -39,11 +39,11 @@ Let `<CLI>` = `python3 -I "<WORKSPACE>/bin/t3po.py"` (on Windows: `python -I "<W
   --scope "<detailed workflow & sources>" \
   --not-my-job "<what it never does>" \
   --stay-quiet-when "<quiet criteria>" \
-  [--schedule "<fixed_time 09:00 Mon-Fri>"] \
+  [--schedule "<fixed_time 09:00 Mon-Fri|fixed_time 09:00 daily|interval 4h|none>"] \
   [--shadow yes|no] \
   [--use-tracker] \
   [--deny "mcp__...__*delete*"] \
-  [--model "<provider/model>"]
+  [--model "<MODEL_LABEL>"]
 ```
 
 ### Email triage bot (`emails` blueprint)
@@ -57,33 +57,47 @@ Let `<CLI>` = `python3 -I "<WORKSPACE>/bin/t3po.py"` (on Windows: `python -I "<W
   [--custom-mcp-prefix "<mcp__prefix__>"] \
   [--triage-rules "<rules>"] \
   [--allow-drafts] \
-  --schedule "<fixed_time 08:15 Mon-Fri>" \
+  --schedule "<fixed_time 08:15 Mon-Fri|fixed_time 08:15 daily|interval 4h|none>" \
   [--shadow yes|no] \
-  [--model "<provider/model>"]
+  [--model "<MODEL_LABEL>"]
 ```
+*(Pass `--allow-drafts` if the user wants "drafts only on ask"; omit `--allow-drafts` to hard-deny `*draft*` in `.claude/settings.json`.)*
 
 ---
 
 ## Step 3 — Create T3 Project, Launch Thread & Wire `W-WAKE`
 
-1. Call `orchestrator_capabilities` if you don't already have the user's chosen model for this bot.
-2. Read `<WORKSPACE>/<slug>/t3.json` for its `scripts` array, then call `t3_project_create`:
+1. Call `orchestrator_capabilities` (filtering out disabled providers) if you don't already have the user's chosen `{instanceId, model, options?}` for this worker bot.
+2. Check `t3_project_list` so you don't duplicate an already-registered folder. Read `<WORKSPACE>/<slug>/t3.json` for its `scripts` array, then call `t3_project_create`:
    - `title`: `"Bot: <Display Name>"`
-   - `workspaceRoot`: `"<WORKSPACE>/<slug>"`
-   - `defaultModelSelection`: user's chosen `{instanceId, model, options?}`
+   - `workspaceRoot`: `"<WORKSPACE>/<slug>"` (resolved absolute path)
+   - `defaultModelSelection`: user's chosen object `{"instanceId": "<providerInstanceId>", "model": "<model>", "options": ...}`
    - `scripts`: the `scripts` array from `t3.json`
 3. Save the returned `projectId`:
    ```bash
-   <CLI> wire-bot --slug "<slug>" --project-id "<PROJECT_ID>" --model "<provider/model>"
+   <CLI> wire-bot --slug "<slug>" --project-id "<PROJECT_ID>" --model "<MODEL_LABEL>"
    ```
-4. Launch the bot's permanent thread via `t3_thread_launch` in `<PROJECT_ID>` (omitting `runtimeMode` so it inherits your current mode cleanly), instructing it to:
-   - Read `AGENTS.md`, `CONTEXT.md`, `instructions.md`, `../shared/FRAMEWORK.md`, and `../POLICY.md`.
-   - Create `W-WAKE` (`type: "webhook"`, `bindToCurrentThread: true`, `freshSession: true`, `filters: [{"path":"body.wake","op":"equals","value":"now"}]`, `dedupe: {"replayKey":"{{body.attemptId}}"}`, `maxDeliveryAgeMinutes: 10`) using the exact `## Prompt` block in `tasks/W-WAKE.md`.
-   - Pipe `webhookUrl` directly into `<CLI> secret set-wake --bot <slug> --stdin` (**never print or log the URL**).
-   - Create any active scheduled task (`EM-1` or `JOB-1`) from `tasks/*.md` (`bindToCurrentThread: true`, `freshSession: true`).
-   - Run `<CLI> wire-bot --slug <slug> --thread-id "<THREAD_ID>" --wwake-task-id "<WWAKE_ID>" [--task-id JOB-1=<ID>]`.
-   - Send `router` a `ready` message (`--wake digest`).
-5. Verify clean wiring:
+4. Launch the bot's permanent thread via `t3_thread_launch`:
+   - `projectId`: `"<PROJECT_ID>"`
+   - `title`: `"<Display Name>"` *(required)*
+   - `modelSelection`: user's chosen object `{"instanceId": "<providerInstanceId>", "model": "<model>", "options": ...}` *(explicitly set so the worker uses its chosen model rather than inheriting the router's model)*
+   - Omit `runtimeMode` so it inherits your current mode cleanly.
+   - Save the returned `threadId` and `link` verbatim!
+   - Instruct the new thread in `message` (marking it as one-time owner-authorized bootstrap):
+     - Read `AGENTS.md`, `CONTEXT.md`, `instructions.md`, `../shared/FRAMEWORK.md`, and `../POLICY.md`.
+     - Create `W-WAKE` (`type: "webhook"`, `bindToCurrentThread: true`, `freshSession: true`, `filters: [{"path":"body.wake","op":"equals","value":"now"}]`, `dedupe: {"replayKey":"{{body.attemptId}}"}`, `maxDeliveryAgeMinutes: 10`), copying `- **title:**` and `## Prompt` verbatim from `tasks/W-WAKE.md`.
+     - Pipe `webhookUrl` directly into `<CLI> secret set-wake --bot <slug> --stdin` using single quotes (**never print or log the URL**):
+       - Windows (PowerShell): `'https://...' | <CLI> secret set-wake --bot <slug> --stdin`
+       - macOS / Linux (Bash/Zsh): `printf '%s' 'https://...' | <CLI> secret set-wake --bot <slug> --stdin`
+       *(If `webhookUrl` is missing or piping fails, delete & recreate `W-WAKE` or ask the owner to copy it from T3 Settings.)*
+     - Create any other `status: active` task (`EM-1` or `JOB-1`) from `tasks/*.md` (`bindToCurrentThread: true`, `freshSession: true`), copying its exact `- **title:**`, schedule, and `## Prompt` verbatim.
+     - Run `<CLI> wire-bot --slug <slug> --wwake-task-id "<WWAKE_ID>" [--task-id JOB-1=<ID>]`.
+     - Send `router` a `ready` message (`--wake digest`).
+5. Wait for the launched thread's setup turn with `t3_thread_wait(threadId: "<THREAD_ID>")`, then record the exact `threadId` from the parent side:
+   ```bash
+   <CLI> wire-bot --slug "<slug>" --thread-id "<THREAD_ID>"
+   ```
+6. Verify clean wiring:
    ```bash
    <CLI> botd tasks-drift
    <CLI> secret check
@@ -97,7 +111,7 @@ Let `<CLI>` = `python3 -I "<WORKSPACE>/bin/t3po.py"` (on Windows: `python -I "<W
 After 3 clean shadow runs:
 1. Summarize the bot's last 3 shadow runs to the owner and ask via a T3 question card: **Flip live** / **Keep shadowing** / **Pause**.
 2. On explicit approval:
-   - Run `<CLI> wire-bot --slug <slug> --shadow false`.
+   - Run `<CLI> wire-bot --slug <slug> --shadow no`.
    - Update `<WORKSPACE>/<slug>/instructions.md` to reflect LIVE status.
    - Notify the worker via `<CLI> bus send --from router --to <slug> --kind reply --wake now --slug flip-live --approval "<owner exact words + thread + timestamp>"`.
 
@@ -106,10 +120,12 @@ After 3 clean shadow runs:
 ## Step 5 — Removing a Bot Cleanly
 
 1. List the bot's T3 scheduled tasks with `list_scheduled_tasks(projectId: "<PROJECT_ID>")` and delete each with `delete_scheduled_task`.
-2. Archive the bot folder and desk file cleanly (nothing is permanently deleted):
+2. Archive the bot's old T3 thread via `t3_thread_organize(threadId: "<THREAD_ID>", action: "archive")`, and clean up its T3 Project so it doesn't linger as a zombie or block re-adding the same slug later:
+   - Call `t3_project_delete(projectId: "<PROJECT_ID>", force: true)` (keeps files on disk; frees the folder path for future reuse), **or** `t3_project_update(projectId: "<PROJECT_ID>", archived: true)` if the owner wants to keep the archived project visible in T3 history.
+3. Archive the bot folder and desk file cleanly (nothing is permanently deleted):
    ```bash
    <CLI> remove-bot --slug "<slug>"
    ```
    The folder moves to `<WORKSPACE>/_archive/<slug>-YYYYMMDD-HHMMSS/`.
-3. Remove the bot's old wake secret file (`~/.t3po/secrets/wake-<slug>-url`) if no longer needed, and archive/settle its old T3 thread.
-4. Run `<CLI> doctor` to confirm the remaining fleet is clean.
+4. Remove the bot's old wake secret file (`~/.t3po/secrets/wake-<slug>-url`) if no longer needed.
+5. Run `<CLI> doctor` to confirm the remaining fleet is clean.

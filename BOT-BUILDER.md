@@ -76,7 +76,7 @@ Let `<CLI>` = `python3 -I "<WORKSPACE>/bin/t3po.py"` (on Windows: `python -I "<W
    ```bash
    <CLI> wire-bot --slug "<slug>" --project-id "<PROJECT_ID>" --model "<provider/model>"
    ```
-4. Launch the bot's permanent thread via `t3_thread_launch` in `<PROJECT_ID>` (`runtimeMode: "full-access"`), instructing it to:
+4. Launch the bot's permanent thread via `t3_thread_launch` in `<PROJECT_ID>` (omitting `runtimeMode` so it inherits your current mode cleanly), instructing it to:
    - Read `AGENTS.md`, `CONTEXT.md`, `instructions.md`, `../shared/FRAMEWORK.md`, and `../POLICY.md`.
    - Create `W-WAKE` (`type: "webhook"`, `bindToCurrentThread: true`, `freshSession: true`, `filters: [{"path":"body.wake","op":"equals","value":"now"}]`, `dedupe: {"replayKey":"{{body.attemptId}}"}`, `maxDeliveryAgeMinutes: 10`) using the exact `## Prompt` block in `tasks/W-WAKE.md`.
    - Pipe `webhookUrl` directly into `<CLI> secret set-wake --bot <slug> --stdin` (**never print or log the URL**).

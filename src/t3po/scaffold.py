@@ -1,6 +1,7 @@
 """Workspace & bot scaffolding, MCP-aware `emails` blueprint, Custom Bot builder, sync, upgrade, and doctor."""
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import difflib
 import json
@@ -8,6 +9,7 @@ import os
 import re
 import shutil
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -105,7 +107,11 @@ def build_mail_deny_rules(provider: str, custom_prefix: str = "", *, allow_draft
         prefix = MAIL_MCP_PRESETS[p]["prefix"]
         if not allow_drafts:
             deny.append(f"{prefix}*draft*")
-    elif p == "custom" and custom_prefix.strip():
+            if p == "google_gmail":
+                deny.append("mcp__google_gmail__*draft*")
+    elif p == "custom":
+        if not custom_prefix.strip():
+            raise ValueError("--mcp-provider custom requires a non-empty --custom-mcp-prefix")
         pref = custom_prefix.strip()
         if not pref.endswith("__"):
             pref = pref.rstrip("_") + "__"
@@ -114,6 +120,43 @@ def build_mail_deny_rules(provider: str, custom_prefix: str = "", *, allow_draft
         if not allow_drafts:
             deny.append(f"{pref}*draft*")
     return list(dict.fromkeys(deny))
+
+
+def _require_initialized(root: Path) -> None:
+    if not config_path(root).is_file():
+        raise ValueError(f"workspace not initialized at {root} (missing {CONFIG_FILENAME} — run `t3po init` first)")
+
+
+@contextlib.contextmanager
+def _workspace_lock(root: Path, timeout: float = 10.0, stale_sec: float = 60.0):
+    """Cross-platform lock file serializing read-modify-write updates on config.json."""
+    lock_path = root / ".t3po-config.lock"
+    deadline = time.monotonic() + timeout
+    fd: int | None = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+            os.close(fd)
+            fd = None
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lock_path.stat().st_mtime > stale_sec:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"timed out waiting for workspace config lock: {lock_path}")
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 # ---------- Thin workspace launcher ----------
@@ -177,13 +220,8 @@ def _cli_cmd(root: Path, cfg: dict[str, Any], *, for_t3_script: bool = False) ->
 
 def _short_cli(root: Path, cfg: dict[str, Any] | None = None) -> str:
     launcher = root / "bin" / "t3po.py"
+    # Never downgrade POSIX shells to bare `python` (absent on macOS 12.3+ & Ubuntu/Debian outside venvs).
     py_cmd = "python" if sys.platform == "win32" else "python3"
-    if cfg and cfg.get("python_path"):
-        p_name = Path(str(cfg["python_path"])).name.lower()
-        if p_name.startswith("python3"):
-            py_cmd = "python3"
-        elif p_name in ("python", "python.exe"):
-            py_cmd = "python"
     return f'{py_cmd} -I "{launcher}"'
 
 
@@ -1007,6 +1045,7 @@ def sync_workspace(root: Path | str, *, dry_run: bool = False) -> dict[str, Any]
     Never touches user-authored `instructions.md`, `memory.md`, `CONTEXT.md`, `POLICY.md`, or `settings.local.json`.
     """
     r = Path(root).resolve()
+    _require_initialized(r)
     cfg = load_config(r)
     today = now_local(cfg).date().isoformat()
     changes: list[str] = []
@@ -1177,6 +1216,53 @@ def add_bot(
     force: bool = False,
 ) -> dict[str, Any]:
     r = Path(root).resolve()
+    _require_initialized(r)
+    with _workspace_lock(r):
+        return _add_bot_locked(
+            r,
+            slug=slug,
+            name=name,
+            blueprint=blueprint,
+            role=role,
+            scope=scope,
+            not_my_job=not_my_job,
+            stay_quiet_when=stay_quiet_when,
+            schedule=schedule,
+            shadow=shadow,
+            deny=deny,
+            model=model,
+            use_tracker=use_tracker,
+            email_address=email_address,
+            mcp_provider=mcp_provider,
+            custom_mcp_prefix=custom_mcp_prefix,
+            triage_rules=triage_rules,
+            allow_drafts=allow_drafts,
+            force=force,
+        )
+
+
+def _add_bot_locked(
+    r: Path,
+    *,
+    slug: str,
+    name: str,
+    blueprint: str,
+    role: str,
+    scope: str,
+    not_my_job: str,
+    stay_quiet_when: str,
+    schedule: str,
+    shadow: bool | None,
+    deny: list[str] | None,
+    model: str,
+    use_tracker: bool,
+    email_address: str,
+    mcp_provider: str,
+    custom_mcp_prefix: str,
+    triage_rules: str,
+    allow_drafts: bool,
+    force: bool,
+) -> dict[str, Any]:
     cfg = load_config(r)
     rslug = cfg_router_slug(cfg)
     s = slug.strip().lower()
@@ -1290,6 +1376,26 @@ def add_bot(
     return {"slug": s, "name": name, "blueprint": bp, "status": status, "shadow": use_shadow, "path": str(bot_dir), "sync": sync_res}
 
 
+def _update_emails_activation_docs(bot_dir: Path, *, mcp_provider: str, custom_prefix: str, status: str | None) -> None:
+    preset = MAIL_MCP_PRESETS.get(mcp_provider, {})
+    mcp_label = preset.get("label") or (f"Custom mail MCP (`{custom_prefix}`)" if mcp_provider == "custom" else "None connected yet (paused)")
+    ctx_p = bot_dir / "CONTEXT.md"
+    if ctx_p.is_file():
+        txt = read_text(ctx_p)
+        new_txt = txt
+        if status == "active":
+            new_txt = re.sub(r"\n?>\s*\*\*Status: PAUSED\*\*[^\n]*\n?", "\n", new_txt)
+        new_txt = re.sub(r"Read new and unread mail since the last run via `[^`]+`\.", f"Read new and unread mail since the last run via `{mcp_label}`.", new_txt)
+        if new_txt != txt:
+            write_atomic(ctx_p, new_txt)
+    ins_p = bot_dir / "instructions.md"
+    if ins_p.is_file():
+        txt = read_text(ins_p)
+        new_txt = re.sub(r"(?m)^(-\s+\*\*Mail MCP:\*\*\s*).*$", rf"\1{mcp_label}", txt)
+        if new_txt != txt:
+            write_atomic(ins_p, new_txt)
+
+
 def wire_bot(
     root: Path | str,
     *,
@@ -1306,162 +1412,183 @@ def wire_bot(
 ) -> dict[str, Any]:
     """Update a bot's live T3 IDs (`project_id`, `thread_id`, `scheduledTaskId`, `shadow`, `status`, mail MCP deny rules)."""
     r = Path(root).resolve()
-    cfg = load_config(r)
-    rslug = cfg_router_slug(cfg)
-    s = slug.strip().lower()
-    if s not in (cfg.get("bots") or {}):
-        raise ValueError(f"unknown bot '{s}'")
-    entry = cfg["bots"][s]
-    if project_id is not None:
-        entry["project_id"] = project_id
-        if s == rslug:
-            cfg["router"]["project_id"] = project_id
-    if thread_id is not None:
-        entry["thread_id"] = thread_id
-        if s == rslug:
-            cfg["router"]["thread_id"] = thread_id
-    if model is not None:
-        entry["model"] = model
-        if s == rslug:
-            cfg["router"]["model"] = model
-    if status is not None:
-        entry["status"] = status
-    if shadow is not None:
-        entry["shadow"] = bool(shadow)
+    _require_initialized(r)
+    with _workspace_lock(r):
+        cfg = load_config(r)
+        rslug = cfg_router_slug(cfg)
+        s = slug.strip().lower()
+        if s not in (cfg.get("bots") or {}):
+            raise ValueError(f"unknown bot '{s}'")
+        entry = cfg["bots"][s]
+        if project_id is not None:
+            entry["project_id"] = project_id
+            if s == rslug:
+                cfg["router"]["project_id"] = project_id
+        if thread_id is not None:
+            entry["thread_id"] = thread_id
+            if s == rslug:
+                cfg["router"]["thread_id"] = thread_id
+        if model is not None:
+            entry["model"] = model
+            if s == rslug:
+                cfg["router"]["model"] = model
+        if status is not None:
+            entry["status"] = status
+        if shadow is not None:
+            entry["shadow"] = bool(shadow)
 
-    if entry.get("blueprint") == "emails" and (mcp_provider is not None or custom_mcp_prefix is not None or allow_drafts is not None):
-        mcp_meta = dict(entry.get("mcp") or {})
-        prov = mcp_provider if mcp_provider is not None else str(mcp_meta.get("provider") or "none")
-        pref = custom_mcp_prefix if custom_mcp_prefix is not None else str(mcp_meta.get("custom_prefix") or "")
-        drafts = allow_drafts if allow_drafts is not None else bool(mcp_meta.get("allow_drafts", False))
-        old_deny = set(build_mail_deny_rules(str(mcp_meta.get("provider") or "none"), str(mcp_meta.get("custom_prefix") or ""), allow_drafts=bool(mcp_meta.get("allow_drafts", False))))
-        keep_custom = [d for d in (entry.get("deny") or []) if d not in old_deny]
-        new_mail_deny = build_mail_deny_rules(prov, pref, allow_drafts=drafts)
-        entry["deny"] = list(dict.fromkeys([*new_mail_deny, *keep_custom]))
-        mcp_meta.update({"provider": prov, "custom_prefix": pref, "allow_drafts": drafts})
-        entry["mcp"] = mcp_meta
+        if entry.get("blueprint") == "emails" and (mcp_provider is not None or custom_mcp_prefix is not None or allow_drafts is not None):
+            mcp_meta = dict(entry.get("mcp") or {})
+            prov = mcp_provider if mcp_provider is not None else str(mcp_meta.get("provider") or "none")
+            pref = custom_mcp_prefix if custom_mcp_prefix is not None else str(mcp_meta.get("custom_prefix") or "")
+            drafts = allow_drafts if allow_drafts is not None else bool(mcp_meta.get("allow_drafts", False))
+            old_prov = str(mcp_meta.get("provider") or "none")
+            old_pref = str(mcp_meta.get("custom_prefix") or "")
+            old_deny = (
+                set(build_mail_deny_rules(old_prov, old_pref, allow_drafts=bool(mcp_meta.get("allow_drafts", False))))
+                if (old_prov != "custom" or old_pref.strip())
+                else set()
+            )
+            keep_custom = [d for d in (entry.get("deny") or []) if d not in old_deny]
+            new_mail_deny = build_mail_deny_rules(prov, pref, allow_drafts=drafts)
+            entry["deny"] = list(dict.fromkeys([*new_mail_deny, *keep_custom]))
+            mcp_meta.update({"provider": prov, "custom_prefix": pref, "allow_drafts": drafts})
+            entry["mcp"] = mcp_meta
+            _update_emails_activation_docs(r / s, mcp_provider=prov, custom_prefix=pref, status=status or entry.get("status"))
+        elif entry.get("blueprint") == "emails" and status == "active":
+            mcp_meta = dict(entry.get("mcp") or {})
+            _update_emails_activation_docs(
+                r / s,
+                mcp_provider=str(mcp_meta.get("provider") or "none"),
+                custom_prefix=str(mcp_meta.get("custom_prefix") or ""),
+                status="active",
+            )
 
-    save_config(r, cfg)
+        save_config(r, cfg)
 
-    # Sync EM-1 task header status when activating/pausing an emails bot
-    if entry.get("blueprint") == "emails" and status in ("active", "paused"):
-        em1 = r / s / "tasks" / "EM-1.md"
-        if em1.is_file():
-            txt = read_text(em1)
-            new_txt = re.sub(r"(?m)^(-\s+\*\*status:\*\*\s*).*$", rf"\1{status}", txt, count=1)
+        # Sync EM-1 task header status when activating/pausing an emails bot
+        if entry.get("blueprint") == "emails" and status in ("active", "paused"):
+            em1 = r / s / "tasks" / "EM-1.md"
+            if em1.is_file():
+                txt = read_text(em1)
+                new_txt = re.sub(r"(?m)^(-\s+\*\*status:\*\*\s*).*$", rf"\1{status}", txt, count=1)
+                if new_txt != txt:
+                    write_atomic(em1, new_txt)
+
+        updated_tasks: list[str] = []
+        for task_code, live_id in (task_updates or {}).items():
+            if not RECIPE_RE.match(task_code):
+                raise ValueError(f"invalid task code {task_code!r}")
+            tf = r / s / "tasks" / f"{task_code}.md"
+            if not tf.is_file():
+                raise ValueError(f"task file not found for bot '{s}': {tf}")
+            txt = read_text(tf)
+            new_txt = re.sub(
+                r"(?m)^(-\s+\*\*scheduledTaskId:\*\*\s*).*$",
+                rf"\1`{live_id}`",
+                txt,
+                count=1,
+            )
             if new_txt != txt:
-                write_atomic(em1, new_txt)
+                write_atomic(tf, new_txt)
+                updated_tasks.append(task_code)
 
-    updated_tasks: list[str] = []
-    for task_code, live_id in (task_updates or {}).items():
-        if not RECIPE_RE.match(task_code):
-            raise ValueError(f"invalid task code {task_code!r}")
-        tf = r / s / "tasks" / f"{task_code}.md"
-        if not tf.is_file():
-            raise ValueError(f"task file not found for bot '{s}': {tf}")
-        txt = read_text(tf)
-        new_txt = re.sub(
-            r"(?m)^(-\s+\*\*scheduledTaskId:\*\*\s*).*$",
-            rf"\1`{live_id}`",
-            txt,
-            count=1,
-        )
-        if new_txt != txt:
-            write_atomic(tf, new_txt)
-            updated_tasks.append(task_code)
-
-    sync_workspace(r, dry_run=False)
-    return {"slug": s, "entry": entry, "updatedTasks": updated_tasks}
+        sync_workspace(r, dry_run=False)
+        return {"slug": s, "entry": entry, "updatedTasks": updated_tasks}
 
 
 def remove_bot(root: Path | str, *, slug: str) -> dict[str, Any]:
     """Archive a worker bot folder safely to `_archive/`, drain its pending bus rows, and update config/registry."""
     r = Path(root).resolve()
-    cfg = load_config(r)
-    rslug = cfg_router_slug(cfg)
-    s = slug.strip().lower()
-    if s == rslug:
-        raise ValueError("refusing to remove the router bot")
-    if s not in (cfg.get("bots") or {}):
-        raise ValueError(f"unknown bot '{s}'")
+    _require_initialized(r)
+    with _workspace_lock(r):
+        cfg = load_config(r)
+        rslug = cfg_router_slug(cfg)
+        s = slug.strip().lower()
+        if s == rslug:
+            raise ValueError("refusing to remove the router bot")
+        if s not in (cfg.get("bots") or {}):
+            raise ValueError(f"unknown bot '{s}'")
 
-    t = now_local(cfg)
-    src = r / s
-    archived_to = ""
-    if src.is_dir():
-        dest = r / "_archive" / f"{s}-{t:%Y%m%d-%H%M%S}"
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src), str(dest))
-        archived_to = str(dest)
+        t = now_local(cfg)
+        src = r / s
+        archived_to = ""
+        if src.is_dir():
+            dest = r / "_archive" / f"{s}-{t:%Y%m%d-%H%M%S}"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dest))
+            archived_to = str(dest)
 
-    desk = router_state_dir(r, cfg) / "desk" / f"{s}.md"
-    if desk.is_file():
-        desk_arch = r / "_archive" / f"desk-{s}-{t:%Y%m%d-%H%M%S}.md"
-        desk_arch.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(desk), str(desk_arch))
+        desk = router_state_dir(r, cfg) / "desk" / f"{s}.md"
+        if desk.is_file():
+            desk_arch = r / "_archive" / f"desk-{s}-{t:%Y%m%d-%H%M%S}.md"
+            desk_arch.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(desk), str(desk_arch))
 
-    # Clean up pending bus items and reservations so dispatch/health-gate don't log perpetual `no_url` / stale alerts.
-    cleared_bus = 0
-    if bus.db_path(r).is_file():
-        c = bus.connect(bus.db_path(r))
-        assert c is not None
-        try:
-            c.execute("BEGIN IMMEDIATE")
-            cur = c.execute(
-                """UPDATE messages
-                   SET status = 'acked', acked_at = ?, ack_reason = 'bot removed',
-                       claim_token = NULL, claim_expires_at = NULL
-                   WHERE LOWER(to_bot) = ? AND status IN ('pending', 'woken')""",
-                (fmt_utc(t), s),
-            )
-            cleared_bus = int(cur.rowcount or 0)
-            c.execute("DELETE FROM wake_reservations WHERE LOWER(bot) = ?", (s,))
-            c.execute("COMMIT")
-        except BaseException:
+        # Clean up pending bus items and reservations so dispatch/health-gate don't log perpetual `no_url` / stale alerts.
+        cleared_bus = 0
+        if bus.db_path(r).is_file():
+            c = bus.connect(bus.db_path(r))
+            assert c is not None
             try:
-                c.execute("ROLLBACK")
-            except Exception:  # noqa: BLE001
-                pass
-            raise
-        finally:
-            c.close()
+                c.execute("BEGIN IMMEDIATE")
+                cur = c.execute(
+                    """UPDATE messages
+                       SET status = 'acked', acked_at = ?, ack_reason = 'bot removed',
+                           claim_token = NULL, claim_expires_at = NULL
+                       WHERE LOWER(to_bot) = ? AND status IN ('pending', 'woken')""",
+                    (fmt_utc(t), s),
+                )
+                cleared_bus = int(cur.rowcount or 0)
+                c.execute("DELETE FROM wake_reservations WHERE LOWER(bot) = ?", (s,))
+                c.execute("COMMIT")
+            except BaseException:
+                try:
+                    c.execute("ROLLBACK")
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
+            finally:
+                c.close()
 
-    cfg["bots"].pop(s, None)
-    save_config(r, cfg)
-    sync_workspace(r, dry_run=False)
-    return {"slug": s, "archivedTo": archived_to, "clearedBusRows": cleared_bus}
+        cfg["bots"].pop(s, None)
+        save_config(r, cfg)
+        sync_workspace(r, dry_run=False)
+        return {"slug": s, "archivedTo": archived_to, "clearedBusRows": cleared_bus}
 
 
 def upgrade_workspace(root: Path | str, *, engine_path: Path | str | None = None, dry_run: bool = False) -> dict[str, Any]:
     """Refresh engine pointer, shared framework docs (backing up prior versions), and managed bot files."""
     r = Path(root).resolve()
-    cfg = load_config(r)
-    eng = str(Path(engine_path).resolve()) if engine_path else str(default_engine_path())
-    old_ver = str(cfg.get("engine_version") or "unknown")
-    t = now_local(cfg)
+    _require_initialized(r)
+    with _workspace_lock(r):
+        cfg = load_config(r)
+        eng = str(Path(engine_path).resolve()) if engine_path else str(default_engine_path())
+        old_ver = str(cfg.get("engine_version") or "unknown")
+        t = now_local(cfg)
 
-    cfg["engine_path"] = eng
-    cfg["engine_version"] = __version__
-    if not dry_run:
-        backup_dir = r / "_archive" / "upgrades" / f"{t:%Y%m%d-%H%M%S}"
-        for rel in ("shared/FRAMEWORK.md", "README.md"):
-            p = r / rel
-            if p.is_file():
-                backup_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(p, backup_dir / p.name)
-        save_config(r, cfg)
-        write_atomic(r / "shared" / "FRAMEWORK.md", render_framework_md(r, cfg))
-        write_atomic(r / "README.md", render_workspace_readme_md(r, cfg))
+        cfg["engine_path"] = eng
+        cfg["engine_version"] = __version__
+        if not dry_run:
+            backup_dir = r / "_archive" / "upgrades" / f"{t:%Y%m%d-%H%M%S}"
+            for rel in ("shared/FRAMEWORK.md", "README.md"):
+                p = r / rel
+                if p.is_file():
+                    backup_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(p, backup_dir / p.name)
+            save_config(r, cfg)
+            write_atomic(r / "shared" / "FRAMEWORK.md", render_framework_md(r, cfg))
+            write_atomic(r / "README.md", render_workspace_readme_md(r, cfg))
 
-    sync_res = sync_workspace(r, dry_run=dry_run)
-    return {
-        "root": str(r),
-        "fromVersion": old_ver,
-        "toVersion": __version__,
-        "enginePath": eng,
-        "dryRun": dry_run,
-        "sync": sync_res,
-    }
+        sync_res = sync_workspace(r, dry_run=dry_run)
+        return {
+            "root": str(r),
+            "fromVersion": old_ver,
+            "toVersion": __version__,
+            "enginePath": eng,
+            "dryRun": dry_run,
+            "sync": sync_res,
+        }
 
 
 # ---------- Diagnostics (`preflight` & `doctor`) ----------

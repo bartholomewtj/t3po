@@ -22,6 +22,8 @@ RECIPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$")
 _FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 _RETIRED_RE = re.compile(r"^\s*(removed|retired)\b", re.I)
+_SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
+_FRAC_SEC_RE = re.compile(r"\.(\d+)(?=(?:[+-]\d{2}:\d{2}|Z)?$)")
 
 
 # ---------- stdio ----------
@@ -188,8 +190,12 @@ def parse_iso(ts: str | None, default_tz: dt.tzinfo | None = None) -> dt.datetim
     raw = str(ts).strip()
     if not raw:
         return None
+    # Python 3.10 rejects fractional seconds other than 3 or 6 digits (e.g., Windows .ToString('o') 7-digit ticks).
+    norm = _FRAC_SEC_RE.sub(lambda m: "." + m.group(1)[:6].ljust(6, "0"), raw)
+    if norm.endswith(("Z", "z")):
+        norm = norm[:-1] + "+00:00"
     try:
-        parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        parsed = dt.datetime.fromisoformat(norm)
     except ValueError:
         return None
     if parsed.tzinfo is None:
@@ -254,6 +260,8 @@ def parse_registry(path: Path | str, skip_names: tuple[str, ...] | set[str] = ()
         if not line.startswith("| ") or line.startswith("| Bot ") or line.startswith("|---"):
             continue
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if not cells or all(_SEP_CELL_RE.match(c) for c in cells):
+            continue
         if len(cells) < 5 or cells[0] in skip or _RETIRED_RE.match(cells[-1]):
             continue
         m_tid = re.search(r"`([^`]+)`", cells[2])

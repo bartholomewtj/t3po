@@ -139,11 +139,11 @@ For **each** bot (router first, then each worker):
    ```
 
 ### 3.4 Launch each bot's permanent thread & wire `W-WAKE`
-Launch the **router (`router`)** first, then each worker bot, using `t3_thread_launch`:
+Launch the **router (`router`)** first and wait for its setup turn to finish, then launch each worker bot **one at a time** (waiting for each to finish before the next), using `t3_thread_launch`:
 - `projectId`: the bot's own `<PROJECT_ID>` (never launch a worker in the router's project!)
 - `title`: `"t3po"` for router, `"<Name>"` for workers
 - `modelSelection`: user's chosen provider/model
-- `runtimeMode`: `"full-access"`
+- Omit `runtimeMode` so each bot inherits your current mode cleanly (or pass a mode not exceeding your own).
 - `message`: use the launch prompt below (filling `<Name>`, `<slug>`, `<WORKSPACE>`, `<OWNER_NAME>`, `<freshSession: false for router | true for workers>`):
 
 ```text

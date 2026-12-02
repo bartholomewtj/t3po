@@ -22,7 +22,7 @@ from .config import (
     secrets_dir_for,
     to_local_dt,
 )
-from .core import fmt_utc, parse_iso, parse_registry, read_text
+from .core import fmt_utc, normalize_hhmm, parse_iso, parse_registry, read_text
 
 RETRY_BACKOFF_MIN = (10, 20, 40)
 FAIL_BACKOFF_MIN = (2, 5, 10)
@@ -789,10 +789,35 @@ def check_probe_heartbeats(
 # ---------- digest-gate & health-gate ----------
 
 def _slot_recipe(cfg: dict[str, Any], slot: str) -> str:
+    norm = normalize_hhmm(slot, field_name="slot")
     for item in (cfg.get("scheduler") or {}).get("digest_slots") or []:
-        if isinstance(item, dict) and item.get("time") == slot and item.get("id"):
-            return str(item["id"])
+        if isinstance(item, dict) and item.get("time"):
+            try:
+                if normalize_hhmm(str(item["time"])) == norm and item.get("id"):
+                    return str(item["id"])
+            except ValueError:
+                pass
     return "DG-1"
+
+
+def digest_expected_cadence_min(cfg: dict[str, Any]) -> int:
+    """Compute max circular gap (in minutes) across configured digest slots (e.g., 1440 for 1 slot)."""
+    mins: list[int] = []
+    for item in (cfg.get("scheduler") or {}).get("digest_slots") or []:
+        if isinstance(item, dict) and item.get("time"):
+            try:
+                hh, mm = _parse_hhmm(normalize_hhmm(str(item["time"])), 8)
+                mins.append(hh * 60 + mm)
+            except ValueError:
+                pass
+    unique = sorted(set(mins))
+    if not unique:
+        return 600
+    if len(unique) == 1:
+        return 1440
+    gaps = [unique[i + 1] - unique[i] for i in range(len(unique) - 1)]
+    gaps.append((1440 - unique[-1]) + unique[0])
+    return max(gaps)
 
 
 def digest_gate(
@@ -808,9 +833,11 @@ def digest_gate(
     """Zero-token digest preflight. Strictly read-only: never mutates digest-seen.json or digest.html."""
     from . import dashboard
 
+    slot = normalize_hhmm(slot, field_name="slot")
     r = Path(root)
     cfg = load_config(r)
     rslug = cfg_router_slug(cfg)
+    cadence_min = digest_expected_cadence_min(cfg)
     t = now if now is not None else now_local(cfg)
     data = botd.collect_status(r, db_path=t3_db, skip_probes={"digest-gate"}, now=t)
     digest_title = title or f"Digest {slot}"
@@ -826,7 +853,7 @@ def digest_gate(
             bus.probe_commit(
                 probe_id="digest-gate",
                 bot=rslug,
-                expected_cadence_min=600,
+                expected_cadence_min=cadence_min,
                 status="error",
                 summary=f"slot {slot} preflight error: {err_txt[:120]}",
                 alert_message={
@@ -853,7 +880,7 @@ def digest_gate(
             bus.probe_commit(
                 probe_id="digest-gate",
                 bot=rslug,
-                expected_cadence_min=600,
+                expected_cadence_min=cadence_min,
                 status="ok",
                 summary=f"slot {slot}: nothing to send",
                 now=t,
@@ -878,7 +905,7 @@ def digest_gate(
             bus.probe_commit(
                 probe_id="digest-gate",
                 bot=rslug,
-                expected_cadence_min=600,
+                expected_cadence_min=cadence_min,
                 status="ok",
                 summary=f"slot {slot}: already {existing['status']} ({existing['id']})",
                 now=t,
@@ -889,7 +916,7 @@ def digest_gate(
     commit = bus.probe_commit(
         probe_id="digest-gate",
         bot=rslug,
-        expected_cadence_min=600,
+        expected_cadence_min=cadence_min,
         status="ok",
         summary=f"slot {slot}: {summary}",
         alert_message={
@@ -944,7 +971,9 @@ def health_gate(
     t = now if now is not None else now_local(cfg)
     overdue_min = int((cfg.get("admission") or {}).get("overdue_settle_min", 720))
 
-    data = botd.collect_status(r, db_path=t3_db, last_messages=True, now=t, schtasks_fn=schtasks_fn)
+    data = botd.collect_status(
+        r, db_path=t3_db, last_messages=True, skip_probes={"health-gate"}, now=t, schtasks_fn=schtasks_fn
+    )
     if not dry_run:
         botd.persist_status(r, data, record_settle=True)
         botd.snapshot_all_bots(r, now=t)

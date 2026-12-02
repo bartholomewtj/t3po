@@ -224,22 +224,30 @@ def _extract_dates(text: str, today: dt.date) -> list[dt.date]:
     return found
 
 
+_SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
+
+
 def _parse_pending_decisions(root: Path) -> list[dict[str, str]]:
     p = root / "shared" / "pending-decisions.md"
     if not p.is_file():
         return []
     out: list[dict[str, str]] = []
     for line in read_text(p).splitlines():
-        if not line.startswith("| ") or line.startswith("| # ") or line.startswith("| Decision") or line.startswith("|---"):
+        s = line.strip()
+        if not s.startswith("|") or s.startswith("| # ") or s.startswith("| Decision") or s.startswith("|---"):
             continue
-        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if not cells or all(_SEP_CELL_RE.match(c) for c in cells):
+            continue
         if len(cells) >= 4:
             # Support either `| # | Decision | From | Deadline | Options |` or 4-col table
             if cells[0].isdigit() and len(cells) >= 5:
                 dec, frm, dl, opts = cells[1], cells[2], cells[3], cells[4]
+            elif cells[0] == "#":
+                continue
             else:
                 dec, frm, dl, opts = cells[0], cells[1], cells[2], cells[3]
-            if dec and dec.lower() not in ("none", "—", "-"):
+            if dec and dec.lower() not in ("none", "—", "-") and not _SEP_CELL_RE.match(dec):
                 out.append({"decision": _plain(dec), "from": _plain(frm), "deadline": _plain(dl), "options": _plain(opts)})
     return out
 
@@ -798,11 +806,12 @@ def run_digest_preflight(
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Strictly read-only digest check. Never writes digest.html or digest-seen.json."""
+    norm_slot = normalize_hhmm(slot, field_name="slot")
     r = Path(root)
     cfg = load_config(r)
     od = out_dir if out_dir is not None else router_state_dir(r, cfg)
     model = build_model(r, title=title, status_data=status_data, now=now)
-    dg, _ = digest_view(model, slot, _load_seen(od / "digest-seen.json"))
+    dg, _ = digest_view(model, norm_slot, _load_seen(od / "digest-seen.json"))
     has_content = bool(dg["cards"] or dg["decisions"] or dg["alerts"])
     summary = (
         f"{len(dg['cards'])} card(s), {len(dg['decisions'])} decision(s), {len(dg['alerts'])} alert(s)"
@@ -829,11 +838,13 @@ def render_dashboard(
     r = Path(root)
     cfg = load_config(r)
     od = out_dir if out_dir is not None else router_state_dir(r, cfg)
-    model = build_model(r, title=title, status_data=status_data, status_file=status_file, now=now)
-
     if view == "digest":
         if not slot:
             raise ValueError("--view digest requires --slot HH:MM")
+        slot = normalize_hhmm(slot, field_name="slot")
+    model = build_model(r, title=title, status_data=status_data, status_file=status_file, now=now)
+
+    if view == "digest":
         seen_file = od / "digest-seen.json"
         dg, new_seen = digest_view(model, slot, _load_seen(seen_file))
         if not (dg["cards"] or dg["decisions"] or dg["alerts"]):

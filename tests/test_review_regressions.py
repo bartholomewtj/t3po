@@ -242,6 +242,141 @@ class ReviewRegressionTests(unittest.TestCase):
         th = tracker.render_tracker_html("| Date | Name |\n|---|---|\n| 2026-06-01 | A |\n| 2026-05-15 | B |\n")
         self.assertIn("numRe.test(av)", th)
 
+    def test_r2_ack_releases_reservation_and_t3_only_followup_succeeds(self) -> None:
+        scaffold.init_workspace(
+            self.root, owner_name="Alex", timezone="UTC", scheduler_mode="t3-only",
+            secrets_dir=self.secrets, t3_db_path=str(self.t3_db),
+        )
+        scaffold.add_bot(self.root, slug="emails", name="Emails", blueprint="emails")
+        scaffold.wire_bot(self.root, slug="router", thread_id="th-r")
+        scaffold.wire_bot(self.root, slug="emails", thread_id="th-e")
+        platform_ops.write_secret_file(platform_ops.secret_wake_path("emails", self.secrets), "https://relay.example/e")
+        create_fixture_t3_db(self.t3_db, threads=[{"thread_id": "th-r"}, {"thread_id": "th-e"}])
+
+        t = dt.datetime(2026, 6, 1, 10, 0, tzinfo=UTC)
+        m1 = bus.send_message(from_bot="router", to_bot="emails", slug="w1", kind="task", wake="now", now=t, root=self.root)
+        r1 = dispatch.dispatch_once(
+            only_bot="emails", now=t, root=self.root, t3_db=self.t3_db, sdir=self.secrets,
+            mem_fn=GOOD_MEM, t3_alive_fn=lambda: True, post_fn=lambda u, p: ("ok", "200"),
+        )
+        self.assertEqual(len(r1["sent"]), 1)
+        bus.ack_message(msg_id=m1["id"], revision=1, bot="emails", now=t + dt.timedelta(seconds=20), root=self.root)
+
+        # Follow-up 45s later (inside old 3m TTL) must dispatch immediately rather than stranding `deferred_busy`!
+        t2 = t + dt.timedelta(seconds=45)
+        bus.send_message(from_bot="router", to_bot="emails", slug="w2", kind="task", wake="now", now=t2, root=self.root)
+        r2 = dispatch.dispatch_once(
+            only_bot="emails", now=t2, root=self.root, t3_db=self.t3_db, sdir=self.secrets,
+            mem_fn=GOOD_MEM, t3_alive_fn=lambda: True, post_fn=lambda u, p: ("ok", "200"),
+        )
+        self.assertEqual(len(r2["sent"]), 1)
+
+    def test_r2_digest_cadence_single_slot_and_slot_path_traversal_blocked(self) -> None:
+        scaffold.init_workspace(
+            self.root, owner_name="Alex", timezone="UTC", digest_slots=[{"id": "DG-1", "time": "08:30", "title": "Morning"}],
+            t3_db_path=str(self.t3_db),
+        )
+        create_fixture_t3_db(self.t3_db, threads=[])
+        cfg = load_config(self.root)
+        self.assertEqual(dispatch.digest_expected_cadence_min(cfg), 1440)
+
+        # Single-slot digest ran 23h ago -> NOT stale (cadence=1440m -> stale after 2160m)
+        t0 = dt.datetime(2026, 6, 1, 8, 30, tzinfo=UTC)
+        dispatch.digest_gate("8:30", now=t0, root=self.root, t3_db=self.t3_db)  # unpadded 8:30 normalized cleanly
+        probs = dispatch.check_probe_heartbeats(self.root, t0 + dt.timedelta(hours=23))
+        self.assertEqual(probs, [])
+
+        # Path traversal in --slot MUST raise ValueError and write nothing outside workspace
+        with self.assertRaises(ValueError):
+            dashboard.render_dashboard(self.root, title="x", view="digest", slot="/../../../../escaped")
+        with self.assertRaises(ValueError):
+            dispatch.digest_gate("../escaped", root=self.root, t3_db=self.t3_db)
+
+    def test_r2_current_run_resolved_needs_owner_settles_and_health_gate_skips_self(self) -> None:
+        scaffold.init_workspace(self.root, owner_name="Alex", timezone="UTC", t3_db_path=str(self.t3_db))
+        scaffold.add_bot(self.root, slug="emails", name="Emails", blueprint="emails")
+        scaffold.wire_bot(self.root, slug="router", thread_id="th-r")
+        scaffold.wire_bot(self.root, slug="emails", thread_id="th-e")
+
+        # Current-run needs_owner (owner_view=False) acked in router -> must unblock settle immediately!
+        t_run = dt.datetime(2026, 6, 1, 8, 15, tzinfo=UTC)
+        m = bus.send_message(
+            from_bot="emails", to_bot="router", slug="q1", kind="task", needs_owner=True, owner_view=False,
+            now=t_run + dt.timedelta(seconds=30), root=self.root,
+        )
+        bus.ack_message(msg_id=m["id"], revision=1, bot="router", now=t_run + dt.timedelta(minutes=2), root=self.root)
+        create_fixture_t3_db(
+            self.t3_db,
+            threads=[{"thread_id": "th-r"}, {"thread_id": "th-e"}],
+            runs=[{"run_id": "r1", "thread_id": "th-e", "status": "completed", "requested_at": "2026-06-01T08:15:00Z", "completed_at": "2026-06-01T08:16:00Z"}],
+        )
+        t_chk = dt.datetime(2026, 6, 1, 9, 0, tzinfo=UTC)
+        st = botd.collect_status(self.root, db_path=self.t3_db, last_messages=True, now=t_chk)
+        self.assertEqual([c["folder"] for c in botd.compute_settle_candidates(self.root, st, now=t_chk)], ["emails"])
+
+        # health_gate after 72h weekend sleep must NOT flag itself stale!
+        t_fri = dt.datetime(2026, 6, 5, 7, 30, tzinfo=UTC)
+        bus.probe_commit(probe_id="health-gate", bot="router", expected_cadence_min=1500, status="ok", summary="green", now=t_fri, root=self.root)
+        t_mon = t_fri + dt.timedelta(hours=72)
+        hg = dispatch.health_gate(dry_run=True, now=t_mon, root=self.root, t3_db=self.t3_db)
+        self.assertFalse(any("probe/scheduler" in r for r in hg["reasons"]))
+
+    def test_r2_py310_7digit_iso_scheduler_parsers_spaced_gfm_custom_mcp_and_uninit_guard(self) -> None:
+        from t3po.core import parse_iso
+
+        # Python 3.10 compatibility: 7 fractional digits (.ToString('o')) parse cleanly
+        dt7 = parse_iso("2026-12-02T18:46:45.1234567+10:00")
+        self.assertIsNotNone(dt7)
+        assert dt7 is not None
+        self.assertEqual(dt7.microsecond, 123456)
+
+        # macOS launchctl print & Linux systemd show real exit codes + timestamps
+        lc_fail = "gui/501/io.t3po.ws.dispatch = {\n  state = not running\n  last exit code = 127\n}\n"
+        self.assertEqual(scheduler.parse_launchctl_print(lc_fail), {"state": "ready", "lastTaskResult": 127})
+        lc_dis = "gui/501/io.t3po.ws.dispatch = {\n  disabled = true\n}\n"
+        self.assertEqual(scheduler.parse_launchctl_print(lc_dis)["state"], "disabled")
+
+        sd = scheduler.parse_systemd_show(
+            "ActiveState=active\nLastTriggerUSec=Mon 2026-06-01 08:30:00 UTC\n",
+            "ActiveState=failed\nResult=exit-code\nExecMainStatus=2\nExecMainExitTimestamp=Mon 2026-06-01 08:30:05 UTC\n",
+        )
+        self.assertEqual(sd["state"], "error")
+        self.assertEqual(sd["lastTaskResult"], 2)
+        self.assertEqual(sd["lastRunTime"], "2026-06-01T08:30:05Z")
+
+        # Spaced GFM separator `| --- | --- |` in pending-decisions.md must NOT create a bogus decision
+        scaffold.init_workspace(self.root, owner_name="Alex", timezone="UTC", t3_db_path=str(self.t3_db))
+        (self.root / "shared" / "pending-decisions.md").write_text(
+            "# Pending Decisions\n\n| # | Decision | From | Deadline | Options |\n| --- | --- | --- | --- | --- |\n",
+            encoding="utf-8",
+        )
+        pf = dashboard.run_digest_preflight(self.root, title="Morning", slot="08:30", status_data={"dbConnected": True, "bots": [], "threadStatus": {}})
+        self.assertFalse(pf["hasContent"])
+
+        # `--mcp-provider custom` without `--custom-mcp-prefix` fails closed!
+        with self.assertRaises(ValueError):
+            scaffold.add_bot(self.root, slug="emails", name="Emails", blueprint="emails", mcp_provider="custom")
+
+        # `google_gmail` denies BOTH hyphen and underscore draft tool names
+        g_deny = scaffold.build_mail_deny_rules("google_gmail", allow_drafts=False)
+        self.assertIn("mcp__google-gmail__*draft*", g_deny)
+        self.assertIn("mcp__google_gmail__*draft*", g_deny)
+
+        # Unpausing `emails` cleans PAUSED banner and Mail MCP line in CONTEXT.md & instructions.md
+        scaffold.add_bot(self.root, slug="emails", name="Emails", blueprint="emails", mcp_provider="none")
+        self.assertIn("Status: PAUSED", (self.root / "emails" / "CONTEXT.md").read_text(encoding="utf-8"))
+        scaffold.wire_bot(self.root, slug="emails", status="active", mcp_provider="google_gmail")
+        self.assertNotIn("Status: PAUSED", (self.root / "emails" / "CONTEXT.md").read_text(encoding="utf-8"))
+        self.assertNotIn("None connected yet", (self.root / "emails" / "instructions.md").read_text(encoding="utf-8"))
+
+        # Uninitialized workspace path fails fast on sync / add-bot / wire-bot / remove-bot / upgrade
+        missing = Path(self.tmp.name) / "nonexistent-ws"
+        with self.assertRaises(ValueError):
+            scaffold.add_bot(missing, slug="scout", name="Scout")
+        with self.assertRaises(ValueError):
+            scaffold.sync_workspace(missing)
+        self.assertFalse(missing.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

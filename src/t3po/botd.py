@@ -713,17 +713,14 @@ def compute_settle_candidates(
             need_dec = flag(ho.get("needsOwner"))
             if not (need_view or need_dec):
                 continue
-            if current:
-                blocked = True
-                break
             if need_view:
-                # owner_view stays held until cleared in the worker thread itself.
-                if ho_ts is None or not any(c > ho_ts for c in cleared):
+                # owner_view stays held while current-run OR until cleared in the worker thread itself.
+                if current or ho_ts is None or not any(c > ho_ts for c in cleared):
                     blocked = True
                     break
             elif need_dec:
-                # needs_owner (without owner_view) unblocks once resolved (acked) in the router thread.
-                if not ho.get("resolved") and (ho_ts is None or not any(c > ho_ts for c in cleared)):
+                # needs_owner (without owner_view) unblocks as soon as resolved (acked) in the router thread.
+                if not ho.get("resolved") and (current or ho_ts is None or not any(c > ho_ts for c in cleared)):
                     blocked = True
                     break
         if blocked:

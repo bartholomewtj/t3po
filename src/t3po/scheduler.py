@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import load_config, now_local, router_slug as cfg_router_slug, router_state_dir
-from .core import fmt_iso, read_text, write_atomic
+from .core import fmt_iso, fmt_utc, read_text, write_atomic
 
 
 def workspace_tag(root: Path | str) -> str:
@@ -375,7 +375,83 @@ def _mark_scheduler_installed(root: Path, cfg: dict[str, Any], backend: str, *, 
     )
 
 
-def _query_macos_tasks(plists: dict[str, str], agents_dir: Path, uid: int) -> list[dict[str, Any]]:
+def parse_launchctl_print(text: str) -> dict[str, Any]:
+    """Parse `launchctl print gui/<uid>/<label>` output into `{state, lastTaskResult}`."""
+    low = (text or "").lower()
+    if "disabled = true" in low:
+        return {"state": "disabled", "lastTaskResult": None}
+    rc = 0
+    m_rc = re.search(r"last exit code\s*=\s*(-?\d+)", low)
+    if m_rc:
+        rc = int(m_rc.group(1))
+    return {"state": "ready", "lastTaskResult": rc}
+
+
+def _parse_systemd_props(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for line in (text or "").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def _parse_systemd_timestamp(val: str | None) -> str | None:
+    s = (val or "").strip()
+    if not s or s.lower() in ("n/a", "0", ""):
+        return None
+    # Typical systemd timestamps: "Mon 2026-06-01 08:30:00 UTC" or "2026-06-01 08:30:00 +1000"
+    m = re.search(r"(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})", s)
+    if not m:
+        return None
+    iso_naive = f"{m.group(1)}T{m.group(2)}"
+    if "UTC" in s.upper() or "GMT" in s.upper():
+        return iso_naive + "Z"
+    m_off = re.search(r"([+-])(\d{2}):?(\d{2})\b", s)
+    if m_off:
+        return f"{iso_naive}{m_off.group(1)}{m_off.group(2)}:{m_off.group(3)}"
+    # Fallback: treat as local system wall-clock time converted to UTC
+    try:
+        local_dt = dt.datetime.fromisoformat(iso_naive).astimezone()
+        return fmt_utc(local_dt)
+    except ValueError:
+        return None
+
+
+def parse_systemd_show(timer_text: str, svc_text: str = "") -> dict[str, Any]:
+    """Parse `systemctl --user show` outputs for a `.timer` and its paired `.service`."""
+    tp = _parse_systemd_props(timer_text)
+    sp = _parse_systemd_props(svc_text)
+
+    timer_state = tp.get("ActiveState", "").lower()
+    if timer_state in ("active", "waiting", "running"):
+        state = "ready"
+    elif timer_state:
+        state = timer_state
+    else:
+        state = "inactive"
+
+    svc_result = sp.get("Result", "").lower()
+    svc_state = sp.get("ActiveState", "").lower()
+    rc: int = 0
+    if "ExecMainStatus" in sp:
+        try:
+            rc = int(sp["ExecMainStatus"])
+        except ValueError:
+            rc = 0
+    if svc_state == "failed" or (svc_result and svc_result not in ("success", "done")):
+        state = "error"
+        if rc == 0:
+            rc = 1
+
+    last_run = _parse_systemd_timestamp(sp.get("ExecMainExitTimestamp")) or _parse_systemd_timestamp(tp.get("LastTriggerUSec"))
+    out: dict[str, Any] = {"state": state, "lastTaskResult": rc}
+    if last_run:
+        out["lastRunTime"] = last_run
+    return out
+
+
+def _query_macos_tasks(plists: dict[str, str], agents_dir: Path, uid: int, log_dir: Path | None = None) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for fname in plists:
         fp = agents_dir / fname
@@ -387,11 +463,18 @@ def _query_macos_tasks(plists: dict[str, str], agents_dir: Path, uid: int) -> li
         if r.returncode != 0:
             out.append({"taskName": fname, "state": "disabled"})
             continue
-        low = (r.stdout or "").lower()
-        if "disabled = true" in low:
-            out.append({"taskName": fname, "state": "disabled"})
-        else:
-            out.append({"taskName": fname, "state": "ready", "lastTaskResult": 0})
+        parsed = parse_launchctl_print(r.stdout or "")
+        rec: dict[str, Any] = {"taskName": fname, **parsed}
+        # Best-effort lastRunTime from the job's stdout/stderr log mtime (for stale-dispatch checks)
+        if log_dir is not None and label.endswith(".dispatch"):
+            mtimes = [
+                p.stat().st_mtime
+                for p in (log_dir / "dispatch.out.log", log_dir / "dispatch.err.log")
+                if p.is_file()
+            ]
+            if mtimes:
+                rec["lastRunTime"] = fmt_utc(dt.datetime.fromtimestamp(max(mtimes), tz=dt.timezone.utc))
+        out.append(rec)
     return out
 
 
@@ -406,12 +489,21 @@ def _query_systemd_tasks(timers: list[str], unit_dir: Path) -> list[dict[str, An
         if r_en.returncode != 0 or en in ("disabled", "masked", "static"):
             out.append({"taskName": tname, "state": "disabled"})
             continue
-        r_act = subprocess.run(["systemctl", "--user", "is-active", tname], capture_output=True, text=True, timeout=10)
-        act = (r_act.stdout or "").strip().lower()
-        if act in ("active", "waiting", "running"):
-            out.append({"taskName": tname, "state": "ready", "lastTaskResult": 0})
-        else:
-            out.append({"taskName": tname, "state": act or "inactive"})
+        r_tshow = subprocess.run(
+            ["systemctl", "--user", "show", tname, "-p", "ActiveState", "-p", "LastTriggerUSec"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        svc = tname[:-6] + ".service" if tname.endswith(".timer") else tname
+        r_sshow = subprocess.run(
+            ["systemctl", "--user", "show", svc, "-p", "ActiveState", "-p", "Result", "-p", "ExecMainStatus", "-p", "ExecMainExitTimestamp"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        parsed = parse_systemd_show(r_tshow.stdout or "", r_sshow.stdout or "")
+        out.append({"taskName": tname, **parsed})
     return out
 
 
@@ -470,7 +562,8 @@ def manage_scheduler(
         if dry_run or action == "plan":
             return {"mode": mode, "action": action, "backend": be, "dryRun": True, "targetDir": str(agents_dir), "files": list(plists.keys()), "preview": plists}
         if action == "status":
-            return {"mode": mode, "action": action, "backend": be, "tasks": _query_macos_tasks(plists, agents_dir, uid)}
+            log_dir = router_state_dir(r, cfg) / "logs"
+            return {"mode": mode, "action": action, "backend": be, "tasks": _query_macos_tasks(plists, agents_dir, uid, log_dir=log_dir)}
         log_dir = router_state_dir(r, cfg) / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         agents_dir.mkdir(parents=True, exist_ok=True)
@@ -559,7 +652,7 @@ def query_windows_tasks(root: Path | str, cfg: dict[str, Any]) -> list[dict[str,
         f"Get-ScheduledTask -TaskName {_ps_quote(prefix + '*')} -ErrorAction SilentlyContinue | ForEach-Object {{ "
         "$i = Get-ScheduledTaskInfo -TaskName $_.TaskName -TaskPath $_.TaskPath; "
         "[pscustomobject]@{taskName=$_.TaskName; state=$_.State.ToString(); "
-        "lastTaskResult=[int64]$i.LastTaskResult; lastRunTime=$i.LastRunTime.ToString('o')} "
+        "lastTaskResult=[int64]$i.LastTaskResult; lastRunTime=$i.LastRunTime.ToString('yyyy-MM-ddTHH:mm:ssK')} "
         "} | ConvertTo-Json -Compress"
     )
     try:

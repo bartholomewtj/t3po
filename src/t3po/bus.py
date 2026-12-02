@@ -665,7 +665,10 @@ def ack_message(
     assert c is not None
     try:
         c.execute("BEGIN IMMEDIATE")
-        row = c.execute("SELECT id, to_bot, revision, status, wake_class FROM messages WHERE id = ?", (msg_id,)).fetchone()
+        row = c.execute(
+            "SELECT id, to_bot, revision, status, wake_class, claim_token FROM messages WHERE id = ?",
+            (msg_id,),
+        ).fetchone()
         if row is None:
             c.execute("ROLLBACK")
             raise BusError(f"message not found: {msg_id}", BAD_INPUT)
@@ -681,15 +684,27 @@ def ack_message(
                 f"revision mismatch for '{msg_id}': expected {row['revision']}, got {revision} — re-read inbox first",
                 REV_CONFLICT,
             )
+        to_bot_res = str(row["to_bot"]).lower()
+        wake_cls = str(row["wake_class"])
+        claim_tok = row["claim_token"]
         c.execute(
             """UPDATE messages
                SET status = ?, acked_at = ?, ack_reason = ?, claim_token = NULL, claim_expires_at = NULL
                WHERE id = ? AND revision = ?""",
             (status, now_iso, reason.strip() or None, msg_id, int(revision)),
         )
+        # Release the wake reservation once all woken rows for that attempt have been acked/blocked.
+        if claim_tok:
+            remaining = c.execute(
+                "SELECT 1 FROM messages WHERE LOWER(to_bot) = ? AND status = 'woken' AND claim_token = ? LIMIT 1",
+                (to_bot_res, claim_tok),
+            ).fetchone()
+            if remaining is None:
+                c.execute(
+                    "DELETE FROM wake_reservations WHERE LOWER(bot) = ? AND attempt_id = ?",
+                    (to_bot_res, claim_tok),
+                )
         c.execute("COMMIT")
-        to_bot_res = str(row["to_bot"]).lower()
-        wake_cls = str(row["wake_class"])
     except BaseException:
         try:
             c.execute("ROLLBACK")

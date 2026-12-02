@@ -211,12 +211,8 @@ class DispatchTests(unittest.TestCase):
                 mem_fn=GOOD_MEM, t3_alive_fn=lambda: True, post_fn=lambda u, p: ("ok", "200"),
             )
             self.assertEqual(len(res["sent"]), 1)
+            # ack_message automatically releases the wake_reservation for that attempt!
             bus.ack_message(msg_id=msg["id"], revision=1, bot="emails", now=tm, root=self.root)
-            # Expire reservation cleanly for next tick
-            c = bus.connect(bus.db_path(self.root))
-            assert c is not None
-            c.execute("DELETE FROM wake_reservations")
-            c.close()
 
         tm5 = t + dt.timedelta(minutes=26)
         bus.send_message(

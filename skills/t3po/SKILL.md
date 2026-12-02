@@ -14,7 +14,7 @@ Check `<skill-dir>/../../` first (when loaded directly from a cloned `t3po` repo
 - **First-time installation / setup questionnaire:** Read and follow `SETUP.md` (from `<skill-dir>/../../SETUP.md` or `~/.t3po/engine/SETUP.md`) end-to-end. Run `preflight --json`, `orchestrator_capabilities`, and `t3_environment_read` before asking questions, interview the user in 3 crisp parts, confirm the summary, scaffold & wire T3 Projects / threads / `W-WAKE` webhooks, optionally install the OS scheduler, and verify with `doctor` + live `html_render` dashboard preview.
 - **Adding, customizing, flipping live, or removing a bot (Day 2):** Read and follow `BOT-BUILDER.md`.
 - **Architecture, tuning `config.json`, or troubleshooting:** Read `ARCHITECTURE.md` and run `<PY> -I "<workspace>/bin/t3po.py" doctor --json`.
-- **Upgrading an existing workspace:** Pull the `t3po` engine repo (`git -C ~/.t3po/engine pull`) and run `<PY> -I "<workspace>/bin/t3po.py" upgrade`.
+- **Upgrading an existing workspace:** Pull the `t3po` engine repo (`git -C ~/.t3po/engine pull`, using `$HOME` in Windows PowerShell) and run `<PY> -I "<workspace>/bin/t3po.py" upgrade`.
 
 ## Hard Rules
 1. Never initialize a git repo inside the user's bots workspace (`~/t3po-bots` or chosen folder).

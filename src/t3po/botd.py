@@ -204,15 +204,20 @@ def parse_schedule_spec(s: str) -> dict[str, Any] | None:
     s = (s or "").strip()
     m = re.match(r"(?i)^fixed_time\s+(\d{1,2}):(\d{2})\s+" + _DAYS_TOKEN, s)
     if m:
+        hh, mm = int(m.group(1)), int(m.group(2))
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            return None
         try:
             days = parse_days(m.group(3))
         except ValueError:
             return None
-        return {"type": "fixed_time", "time": f"{int(m.group(1)):02d}:{m.group(2)}", "days": days}
+        return {"type": "fixed_time", "time": f"{hh:02d}:{mm:02d}", "days": days}
     m = re.match(r"(?i)^interval\s+(\d+(?:\.\d+)?)\s*([hm])\b", s)
     if m:
         val = float(m.group(1))
         hours = val if m.group(2).lower() == "h" else val / 60.0
+        if hours * 60.0 < 1.0:
+            return None
         return {"type": "interval", "hours": hours}
     m = re.match(r"(?i)^once\s+`?(\S+?)`?(?:\s|$)", s)
     if m:

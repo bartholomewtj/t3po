@@ -23,6 +23,7 @@ from .config import (
     default_engine_path,
     default_workspace_root,
     detect_local_tz_info,
+    is_t3po_workspace,
     load_config,
     now_local,
     resolve_t3_db_path,
@@ -62,7 +63,7 @@ MAIL_MCP_PRESETS: dict[str, dict[str, Any]] = {
         ],
     },
     "google_gmail": {
-        "label": "Google Workspace Gmail MCP (`google-gmail`)",
+        "label": "Google Workspace Gmail MCP (google-gmail)",
         "prefix": "mcp__google-gmail__",
         "read_hint": "search_threads, get_thread, get_message, label_thread, unlabel_thread, list_labels",
         "deny_send_destructive": [
@@ -74,12 +75,18 @@ MAIL_MCP_PRESETS: dict[str, dict[str, Any]] = {
             "mcp__google-gmail__mark_thread_spam",
             "mcp__google-gmail__mark_message_spam",
             "mcp__google-gmail__apply_sensitive_*",
+            "mcp__google-gmail__create_filter",
+            "mcp__google-gmail__create_label",
+            "mcp__google-gmail__update_label",
             "mcp__google-gmail__*send*",
             "mcp__google-gmail__*reply*",
             "mcp__google-gmail__*forward*",
             "mcp__google-gmail__*trash*",
             "mcp__google-gmail__*spam*",
             "mcp__google-gmail__*delete*",
+            "mcp__google_gmail__create_filter",
+            "mcp__google_gmail__create_label",
+            "mcp__google_gmail__update_label",
             "mcp__google_gmail__*send*",
             "mcp__google_gmail__*reply*",
             "mcp__google_gmail__*forward*",
@@ -89,7 +96,7 @@ MAIL_MCP_PRESETS: dict[str, dict[str, Any]] = {
         ],
     },
     "local_gmail": {
-        "label": "Local Gmail MCP (`gmail` / `workspace-mcp`)",
+        "label": "Local Gmail MCP (gmail / workspace-mcp)",
         "prefix": "mcp__gmail__",
         "read_hint": "search_gmail_messages, get_gmail_thread_content, modify_gmail_message_labels",
         "deny_send_destructive": [
@@ -196,7 +203,7 @@ def _resolve_engine() -> Path:
 
 
 def main() -> int:
-    os.environ.setdefault("T3PO_ROOT", str(WORKSPACE))
+    os.environ["T3PO_ROOT"] = str(WORKSPACE)
     engine = _resolve_engine()
     src = str(engine / "src")
     if src not in sys.path:
@@ -223,6 +230,22 @@ def _cli_cmd(root: Path, cfg: dict[str, Any], *, for_t3_script: bool = False) ->
     return f'{py_part} -I "{launcher}"'
 
 
+def _win_short_path(path_str: str) -> str:
+    """Convert a spaced Windows executable path to its spaceless 8.3 short path when available."""
+    if sys.platform != "win32" or " " not in path_str:
+        return path_str
+    try:
+        import ctypes
+
+        buf = ctypes.create_unicode_buffer(1024)
+        if ctypes.windll.kernel32.GetShortPathNameW(path_str, buf, len(buf)):
+            if buf.value and " " not in buf.value:
+                return buf.value
+    except Exception:  # noqa: BLE001
+        pass
+    return path_str
+
+
 def _short_cli(root: Path, cfg: dict[str, Any] | None = None) -> str:
     launcher = root / "bin" / "t3po.py"
     # Never downgrade POSIX shells to bare `python` (absent on macOS 12.3+ & Ubuntu/Debian outside venvs).
@@ -239,7 +262,8 @@ def _short_cli(root: Path, cfg: dict[str, Any] | None = None) -> str:
             except OSError:
                 same = False
         if not same:
-            py_cmd = f'"{py}"' if " " in py else py
+            py_clean = _win_short_path(py)
+            py_cmd = f'"{py_clean}"' if " " in py_clean else py_clean
             return f'{py_cmd} -I "{launcher}"'
     return f'{default_cmd} -I "{launcher}"'
 
@@ -544,7 +568,7 @@ def render_new_router_thread_md(root: Path, cfg: dict[str, Any]) -> str:
 1. Read `AGENTS.md`, `CONTEXT.md`, `instructions.md`, and `../shared/FRAMEWORK.md`.
 2. If taking over as a new router thread, follow `refresh.md` ("Taking over as a new router thread"):
    - Find your real T3 `threadId` via `orchestrator_capabilities` (`parentThreadId`) or `t3_thread_list` (`currentThreadId`) — never paste an internal provider conversation ID — and register it via `{cli} wire-bot --slug {rslug} --thread-id <your-t3-thread-id> --project-id <project-id>`.
-   - Create your `W-WAKE` webhook task copying the exact `- **title:**` and `## Prompt` block verbatim from `tasks/W-WAKE.md` (`bindToCurrentThread: true`, `freshSession: false`, `filters: [{{"path":"body.wake","op":"equals","value":"now"}}]`, `dedupe: {{"replayKey":"{{{{body.attemptId}}}}"}}`, `maxDeliveryAgeMinutes: 10`), store its URL via `{cli} secret set-wake --bot {rslug} --stdin` (single-quoted in PowerShell/Bash; never print it!), and record the `scheduledTaskId` via `{cli} wire-bot --slug {rslug} --wwake-task-id <id>`.
+   - Create your `W-WAKE` webhook task copying the exact `- **title:**` and `## Prompt` block verbatim from `tasks/W-WAKE.md` (`bindToCurrentThread: true`, `freshSession: false`, `filters: [{{"path":"body.wake","op":"equals","value":"now"}}]`, `dedupe: {{"replayKey":"{{{{body.attemptId}}}}"}}`, `maxDeliveryAgeMinutes: 10`), store its URL via `{cli} secret set-wake --bot {rslug} --stdin` (PowerShell: `'https://...' | ...`; Bash/Zsh including Git Bash: `printf '%s' 'https://...' | ...`; never print it!), and record the `scheduledTaskId` via `{cli} wire-bot --slug {rslug} --wwake-task-id <id>`.
    - Verify `{cli} botd tasks-drift` is clean, drain `{cli} bus inbox --bot {rslug}`, and run `{cli} dashboard --title "{rname} dashboard"`.
 3. Never auto-settle this router thread. Never print secrets.
 """
@@ -767,7 +791,7 @@ def _render_router_refresh_md(root: Path, cfg: dict[str, Any]) -> str:
 3. Launch the replacement thread inside **that bot's own T3 Project** (`t3_thread_launch` with `title` and `modelSelection` object), record its returned `threadId` via `{cli} wire-bot --slug <slug> --thread-id <tid>`, and instruct the replacement thread to:
    - Read `AGENTS.md`, `CONTEXT.md`, `instructions.md`, `state/journal-auto.md`, `state/journal.md`, `memory.md`.
    - Recreate active tasks from `tasks/*.md` (including `W-WAKE`) with `schedule_task(bindToCurrentThread: true, freshSession: true)`, copying each file's exact `- **title:**` and `## Prompt` verbatim.
-   - Save the new `W-WAKE` webhook URL via `{cli} secret set-wake --bot <slug> --stdin` (single-quoted in PowerShell/Bash; never print it!).
+   - Save the new `W-WAKE` webhook URL via `{cli} secret set-wake --bot <slug> --stdin` (PowerShell: `'https://...' | ...`; Bash/Zsh including Git Bash: `printf '%s' 'https://...' | ...`; never print it!).
    - Record created task IDs via `{cli} wire-bot --slug <slug> --wwake-task-id <task_id> [--task-id CODE=ID]`.
    - Send `{rslug}` a `ready` message via `{cli} bus send`.
 4. Delete the old thread's tasks, run `{cli} botd tasks-drift` to verify `0` drift, and settle/archive the old thread.
@@ -792,7 +816,7 @@ def _render_router_rare_md(root: Path, cfg: dict[str, Any]) -> str:
    - **Flip live** (disable shadow mode so the bot can execute its scoped actions)
    - **Keep shadowing** (3 more runs)
    - **Pause bot**
-3. Only on {owner}'s explicit yes: run `{cli} wire-bot --slug <bot> --shadow no`, update the bot's `instructions.md` shadow status note, and send the bot a `now` message with `--approval` recording {owner}'s exact words.
+3. Only on {owner}'s explicit yes: run `{cli} wire-bot --slug <bot> --shadow no` (updates `config.json` and `<bot>/instructions.md` automatically) and send the bot a `now` message with `--approval` recording {owner}'s exact words.
 
 ## Emergency kill switch
 - Pause all webhook wakes without losing bus messages: create `{root / rslug / 'state' / 'dispatch.disabled'}`.
@@ -824,6 +848,30 @@ _Updated: {today_iso}_
 """
 
 
+def _shadow_mode_line(blueprint: str, slug: str, owner: str, shadow: bool) -> str:
+    if blueprint == "emails":
+        return (
+            f"**SHADOW MODE ACTIVE:** read-only — do NOT label, archive, star, or draft in the mailbox yet. "
+            f"Write proposed actions only inside `{slug}/state/` and send reports with `--shadow`."
+            if shadow
+            else "LIVE: allowed to label, archive (remove INBOX only), and star as configured below."
+        )
+    return (
+        f"**SHADOW MODE ACTIVE:** write only inside `{slug}/` and mark outgoing reports with `--shadow` until {owner} flips you live."
+        if shadow
+        else f"LIVE within `../POLICY.md` and `{slug}/instructions.md`."
+    )
+
+
+def _draft_rule_line(owner: str, allow_drafts: bool) -> str:
+    if allow_drafts:
+        return f"Drafts only when {owner} explicitly asks; **{owner} always presses send**."
+    return (
+        f"Never create drafts (hard-denied in `.claude/settings.json` until {owner} enables drafts via "
+        "`wire-bot --allow-drafts yes`)."
+    )
+
+
 def _render_emails_files(
     root: Path,
     cfg: dict[str, Any],
@@ -844,18 +892,10 @@ def _render_emails_files(
     rname = cfg_router_name(cfg)
     cli = _short_cli(root, cfg)
     preset = MAIL_MCP_PRESETS.get(mcp_provider, {})
-    mcp_label = preset.get("label") or (f"Custom mail MCP (`{custom_prefix}`)" if mcp_provider == "custom" else "None connected yet (paused)")
+    mcp_label = preset.get("label") or (f"Custom mail MCP ({custom_prefix})" if mcp_provider == "custom" else "None connected yet (paused)")
     read_hint = preset.get("read_hint") or "Use your configured read/search/label mail MCP tools."
-    draft_rule = (
-        f"Drafts only when {owner} explicitly asks; **{owner} always presses send**."
-        if allow_drafts
-        else f"Never create drafts unless {owner} explicitly asks in a fresh approval."
-    )
-    shadow_note = (
-        f"**SHADOW MODE ACTIVE:** read-only — do NOT label, archive, star, or draft in the mailbox yet. Write proposed actions only inside `{slug}/state/` and send reports with `--shadow`."
-        if shadow
-        else "LIVE: allowed to label, archive (remove INBOX only), and star as configured below."
-    )
+    draft_rule = _draft_rule_line(owner, allow_drafts)
+    shadow_note = _shadow_mode_line("emails", slug, owner, shadow)
     em1_activate_note = (
         f", then create the `EM-1` task in this bot's thread (from `tasks/EM-1.md`) and record its ID with `{cli} wire-bot --slug {slug} --task-id EM-1=<scheduledTaskId>`"
         if schedule
@@ -885,7 +925,7 @@ One job: triage `{email_address or "(configure email address)"}` — label, arch
 
 ## Process
 1. Read new and unread mail since the last run via `{mcp_label}`.
-2. Apply triage rules (`instructions.md`). {shadow_note}
+2. Apply triage rules and active mode (shadow vs live) from `instructions.md`.
 3. Send `{rslug}` a `--wake digest` summary (with `--headline`) only when there is something actionable or upcoming dates; use `--wake now --priority urgent` for urgent security/money/24h-deadline mail.
 
 ## Outputs
@@ -988,11 +1028,7 @@ def _render_custom_files(
     rslug = cfg_router_slug(cfg)
     rname = cfg_router_name(cfg)
     cli = _short_cli(root, cfg)
-    shadow_note = (
-        f"**SHADOW MODE ACTIVE:** write only inside `{slug}/` and mark outgoing reports with `--shadow` until {owner} flips you live."
-        if shadow
-        else f"LIVE within `../POLICY.md` and `{slug}/instructions.md`."
-    )
+    shadow_note = _shadow_mode_line("custom", slug, owner, shadow)
     tracker_line = (
         f"- Rebuild `state/tracker.html` after updating `state/tracker.md`: `{cli} tracker --input \"{root / slug / 'state' / 'tracker.md'}\" --output \"{root / slug / 'state' / 'tracker.html'}\" --title \"{name} tracker\"`.\n"
         if use_tracker
@@ -1011,7 +1047,7 @@ One job: {role}. Reports to {owner} through {rname}.
 
 ## Process
 1. Read inputs and drain `bus inbox --bot {slug}`.
-2. Execute the scoped job in `instructions.md` ({shadow_note}).
+2. Execute the scoped job and active mode (shadow vs live) in `instructions.md`.
 3. Report actionable results to `{rslug}` via `{cli} bus send` (`--wake digest` routine, `--wake now` for urgent or `--needs-owner`).
 4. Rewrite `state/last-run.md` and `state/journal.md`, ack handled bus items, and re-check `bus inbox --count`.
 
@@ -1431,22 +1467,65 @@ def _add_bot_locked(
     return {"slug": s, "name": name, "blueprint": bp, "status": status, "shadow": use_shadow, "path": str(bot_dir), "sync": sync_res}
 
 
-def _update_emails_activation_docs(bot_dir: Path, *, mcp_provider: str, custom_prefix: str, status: str | None) -> None:
+def _update_bot_mode_doc(bot_dir: Path, *, blueprint: str, slug: str, owner: str, shadow: bool) -> None:
+    mode_line = _shadow_mode_line(blueprint, slug, owner, shadow)
+    ins_p = bot_dir / "instructions.md"
+    if ins_p.is_file():
+        txt = read_text(ins_p)
+        new_txt = re.sub(r"(?m)^(-\s+\*\*Mode:\*\*\s*).*$", lambda m: f"{m.group(1)}{mode_line}", txt)
+        if new_txt != txt:
+            write_atomic(ins_p, new_txt)
+    # Also clean legacy CONTEXT.md files that may still embed an old hardcoded shadow banner.
+    ctx_p = bot_dir / "CONTEXT.md"
+    if ctx_p.is_file():
+        txt = read_text(ctx_p)
+        new_txt = re.sub(
+            r"(?m)^(2\.\s+Apply triage rules )\(\`instructions\.md\`\)\.\s+[^\n]+$",
+            r"\1and active mode (shadow vs live) from `instructions.md`.",
+            txt,
+        )
+        new_txt = re.sub(
+            r"(?m)^(2\.\s+Execute the scoped job )in `instructions\.md` \([^\n]+\)\.$",
+            r"\1and active mode (shadow vs live) in `instructions.md`.",
+            new_txt,
+        )
+        if new_txt != txt:
+            write_atomic(ctx_p, new_txt)
+
+
+def _update_emails_activation_docs(
+    bot_dir: Path,
+    *,
+    mcp_provider: str,
+    custom_prefix: str,
+    status: str | None,
+    allow_drafts: bool | None = None,
+    owner: str = "Owner",
+) -> None:
     preset = MAIL_MCP_PRESETS.get(mcp_provider, {})
-    mcp_label = preset.get("label") or (f"Custom mail MCP (`{custom_prefix}`)" if mcp_provider == "custom" else "None connected yet (paused)")
+    mcp_label = preset.get("label") or (f"Custom mail MCP ({custom_prefix})" if mcp_provider == "custom" else "None connected yet (paused)")
+    read_hint = preset.get("read_hint") or "Use your configured read/search/label mail MCP tools."
     ctx_p = bot_dir / "CONTEXT.md"
     if ctx_p.is_file():
         txt = read_text(ctx_p)
         new_txt = txt
         if status == "active":
             new_txt = re.sub(r"\n?>\s*\*\*Status: PAUSED\*\*[^\n]*\n?", "\n", new_txt)
-        new_txt = re.sub(r"Read new and unread mail since the last run via `[^`]+`\.", f"Read new and unread mail since the last run via `{mcp_label}`.", new_txt)
+        new_txt = re.sub(
+            r"(?m)^(1\.\s+Read new and unread mail since the last run via )[^\n]+\.$",
+            lambda m: f"{m.group(1)}`{mcp_label}`.",
+            new_txt,
+        )
         if new_txt != txt:
             write_atomic(ctx_p, new_txt)
     ins_p = bot_dir / "instructions.md"
     if ins_p.is_file():
         txt = read_text(ins_p)
-        new_txt = re.sub(r"(?m)^(-\s+\*\*Mail MCP:\*\*\s*).*$", rf"\1{mcp_label}", txt)
+        new_txt = re.sub(r"(?m)^(-\s+\*\*Mail MCP:\*\*\s*).*$", lambda m: f"{m.group(1)}{mcp_label}", txt)
+        new_txt = re.sub(r"(?m)^(-\s+Tool hint:\s*).*$", lambda m: f"{m.group(1)}`{read_hint}`", new_txt)
+        if allow_drafts is not None:
+            dr = _draft_rule_line(owner, allow_drafts)
+            new_txt = re.sub(r"(?m)^(-\s+\*\*Drafts:\*\*\s*).*$", lambda m: f"{m.group(1)}{dr}", new_txt)
         if new_txt != txt:
             write_atomic(ins_p, new_txt)
 
@@ -1489,8 +1568,17 @@ def wire_bot(
                 cfg["router"]["model"] = model
         if status is not None:
             entry["status"] = status
+        owner_name = str((cfg.get("owner") or {}).get("name") or "Owner")
         if shadow is not None:
             entry["shadow"] = bool(shadow)
+            if s != rslug:
+                _update_bot_mode_doc(
+                    r / s,
+                    blueprint=str(entry.get("blueprint") or "custom"),
+                    slug=s,
+                    owner=owner_name,
+                    shadow=bool(shadow),
+                )
 
         if entry.get("blueprint") == "emails" and (mcp_provider is not None or custom_mcp_prefix is not None or allow_drafts is not None):
             mcp_meta = dict(entry.get("mcp") or {})
@@ -1509,7 +1597,14 @@ def wire_bot(
             entry["deny"] = list(dict.fromkeys([*new_mail_deny, *keep_custom]))
             mcp_meta.update({"provider": prov, "custom_prefix": pref, "allow_drafts": drafts})
             entry["mcp"] = mcp_meta
-            _update_emails_activation_docs(r / s, mcp_provider=prov, custom_prefix=pref, status=status or entry.get("status"))
+            _update_emails_activation_docs(
+                r / s,
+                mcp_provider=prov,
+                custom_prefix=pref,
+                status=status or entry.get("status"),
+                allow_drafts=drafts,
+                owner=owner_name,
+            )
         elif entry.get("blueprint") == "emails" and status == "active":
             mcp_meta = dict(entry.get("mcp") or {})
             _update_emails_activation_docs(
@@ -1517,6 +1612,8 @@ def wire_bot(
                 mcp_provider=str(mcp_meta.get("provider") or "none"),
                 custom_prefix=str(mcp_meta.get("custom_prefix") or ""),
                 status="active",
+                allow_drafts=bool(mcp_meta.get("allow_drafts", False)),
+                owner=owner_name,
             )
 
         save_config(r, cfg)
@@ -1673,10 +1770,12 @@ def _detect_suggested_owner() -> str:
     return ""
 
 
-def run_preflight(root: Path | str | None = None) -> dict[str, Any]:
+def run_preflight(root: Path | str | None = None, *, t3_db: Path | None = None) -> dict[str, Any]:
     """Environment preflight check run by the setup agent before the questionnaire."""
-    cfg = load_config(root) if (root and config_path(root).is_file()) else None
-    t3_db = resolve_t3_db_path(cfg)
+    checked = Path(root).expanduser().resolve() if root else default_workspace_root()
+    ws_exists = is_t3po_workspace(checked)
+    cfg = load_config(checked) if ws_exists else None
+    db_path = t3_db if t3_db is not None else resolve_t3_db_path(cfg)
     plat = platform_ops.platform_summary()
     tz_info = detect_local_tz_info()
     return {
@@ -1688,10 +1787,11 @@ def run_preflight(root: Path | str | None = None) -> dict[str, Any]:
         "zoneinfoAvailable": zoneinfo_available(),
         "suggestedOwner": _detect_suggested_owner(),
         "defaultWorkspace": str(default_workspace_root()),
-        "t3DbPath": str(t3_db),
-        "t3DbFound": t3_db.is_file(),
+        "checkedWorkspace": str(checked),
+        "t3DbPath": str(db_path),
+        "t3DbFound": db_path.is_file(),
         "defaultSecretsDir": str(secrets_dir_for(cfg)),
-        "workspaceExists": bool(root and config_path(root).is_file()),
+        "workspaceExists": ws_exists,
     }
 
 

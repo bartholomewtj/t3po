@@ -455,6 +455,76 @@ class ReviewRegressionTests(unittest.TestCase):
         ps = scheduler.render_windows_ps(self.root, load_config(self.root), action="install")
         self.assertIn("$env:USERDOMAIN", ps)
 
+    def test_r4_cold_start_r2_audit_fixes(self) -> None:
+        from t3po.config import find_workspace_root, is_t3po_workspace
+
+        # 1. Unrelated app config.json in cwd/ancestor must NOT be misdetected as a t3po workspace
+        app_dir = Path(self.tmp.name) / "some-app"
+        sub_dir = app_dir / "nested"
+        sub_dir.mkdir(parents=True)
+        (app_dir / "config.json").write_text('{"port": 3000, "env": "dev"}\n', encoding="utf-8")
+        self.assertFalse(is_t3po_workspace(app_dir))
+        found = find_workspace_root(explicit=None, cwd=sub_dir)
+        self.assertNotEqual(found, app_dir)
+
+        # preflight --t3-db honors explicit DB path and reports checkedWorkspace
+        create_fixture_t3_db(self.t3_db, threads=[])
+        r_pre = subprocess.run(
+            [sys.executable, "-I", str(CLI_ENTRY), "preflight", "--root", str(app_dir), "--t3-db", str(self.t3_db), "--json"],
+            capture_output=True, text=True, cwd=str(sub_dir), timeout=20,
+        )
+        self.assertEqual(r_pre.returncode, 0, r_pre.stderr)
+        pre = json.loads(r_pre.stdout)
+        self.assertFalse(pre["workspaceExists"])
+        self.assertTrue(pre["t3DbFound"])
+        self.assertEqual(Path(pre["t3DbPath"]).resolve(), self.t3_db.resolve())
+        self.assertEqual(Path(pre["checkedWorkspace"]).resolve(), app_dir.resolve())
+
+        # 2. Shadow-flip updates instructions.md automatically and CONTEXT.md has zero stale SHADOW text
+        scaffold.init_workspace(self.root, owner_name="Alex", timezone="UTC", t3_db_path=str(self.t3_db))
+        scaffold.add_bot(self.root, slug="emails", name="Emails", blueprint="emails", mcp_provider="google_gmail")
+        scaffold.add_bot(self.root, slug="scout", name="Scout", blueprint="custom", role="Watch feeds")
+        for slug in ("emails", "scout"):
+            self.assertNotIn("SHADOW MODE ACTIVE", (self.root / slug / "CONTEXT.md").read_text(encoding="utf-8"))
+            self.assertIn("SHADOW MODE ACTIVE", (self.root / slug / "instructions.md").read_text(encoding="utf-8"))
+            scaffold.wire_bot(self.root, slug=slug, shadow=False)
+            self.assertNotIn("SHADOW MODE ACTIVE", (self.root / slug / "instructions.md").read_text(encoding="utf-8"))
+            self.assertIn("- **Mode:** LIVE", (self.root / slug / "instructions.md").read_text(encoding="utf-8"))
+
+        # 3. Preset labels have no inner backticks; switching mail MCP refreshes CONTEXT + Tool hint + Drafts; google_gmail denies filter/label mutations
+        for pname, pmeta in scaffold.MAIL_MCP_PRESETS.items():
+            self.assertNotIn("`", pmeta["label"], f"preset {pname} label should not contain backticks")
+        g_deny = scaffold.build_mail_deny_rules("google_gmail", allow_drafts=False)
+        for tool in ("mcp__google-gmail__create_filter", "mcp__google-gmail__create_label", "mcp__google-gmail__update_label"):
+            self.assertIn(tool, g_deny)
+
+        scaffold.wire_bot(self.root, slug="emails", mcp_provider="claude_ai_gmail", allow_drafts=True)
+        e_ctx = (self.root / "emails" / "CONTEXT.md").read_text(encoding="utf-8")
+        e_ins = (self.root / "emails" / "instructions.md").read_text(encoding="utf-8")
+        self.assertIn("via `claude.ai Gmail connector`.", e_ctx)
+        self.assertIn("- **Mail MCP:** claude.ai Gmail connector", e_ins)
+        self.assertIn("Drafts only when Alex explicitly asks", e_ins)
+        self.assertIn("`search_threads, get_thread, get_message, label_thread, unlabel_thread`", e_ins)
+
+        # 4. bin/t3po.py enforces its own workspace root even when T3PO_ROOT env points elsewhere
+        ws_b = Path(self.tmp.name) / "ws-b"
+        scaffold.init_workspace(ws_b, owner_name="Taylor", timezone="UTC")
+        env_other = {**os.environ, "T3PO_ROOT": str(self.root)}
+        r_b = subprocess.run(
+            [sys.executable, "-I", str(ws_b / "bin" / "t3po.py"), "preflight", "--json"],
+            capture_output=True, text=True, env=env_other, timeout=20,
+        )
+        self.assertEqual(r_b.returncode, 0, r_b.stderr)
+        self.assertEqual(Path(json.loads(r_b.stdout)["checkedWorkspace"]).resolve(), ws_b.resolve())
+
+        # 5. parse_schedule_spec rejects out-of-range HH:MM and sub-minute intervals
+        self.assertIsNone(botd.parse_schedule_spec("fixed_time 25:99 daily"))
+        self.assertIsNone(botd.parse_schedule_spec("fixed_time 12:60 Mon-Fri"))
+        self.assertIsNone(botd.parse_schedule_spec("interval 0h"))
+        self.assertIsNone(botd.parse_schedule_spec("interval 0.5m"))
+        self.assertIsNotNone(botd.parse_schedule_spec("fixed_time 00:00 daily"))
+        self.assertIsNotNone(botd.parse_schedule_spec("interval 1m"))
+
 
 if __name__ == "__main__":
     unittest.main()

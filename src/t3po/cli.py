@@ -332,7 +332,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if a.cmd == "preflight":
-            res = scaffold.run_preflight(root)
+            res = scaffold.run_preflight(root, t3_db=t3_db)
             if a.json:
                 _print_json(res)
             else:
@@ -765,6 +765,6 @@ def main(argv: list[str] | None = None) -> int:
     except bus.BusError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return e.exit_code
-    except (ValueError, FileExistsError, RuntimeError, subprocess.CalledProcessError, sqlite3.Error) as e:
+    except (ValueError, FileExistsError, RuntimeError, OSError, subprocess.CalledProcessError, sqlite3.Error) as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2

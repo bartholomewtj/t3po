@@ -412,8 +412,23 @@ def secrets_dir_for(cfg: dict[str, Any] | None = None) -> Path:
     return default_secrets_dir()
 
 
+def is_t3po_workspace(root: Path | str) -> bool:
+    """Return True if `<root>/config.json` is an actual t3po workspace config (not an unrelated app config.json)."""
+    r = Path(root)
+    p = config_path(r)
+    if not p.is_file():
+        return False
+    if (r / "bin" / "t3po.py").is_file():
+        return True
+    try:
+        raw = json.loads(read_text(p))
+    except (OSError, ValueError):
+        return False
+    return isinstance(raw, dict) and isinstance(raw.get("router"), dict) and isinstance(raw.get("bots"), dict)
+
+
 def find_workspace_root(explicit: str | Path | None = None, cwd: Path | None = None) -> Path:
-    """Resolve workspace root: --root > T3PO_ROOT env > nearest ancestor with config.json > default."""
+    """Resolve workspace root: --root > T3PO_ROOT env > nearest ancestor t3po workspace > default."""
     if explicit:
         return Path(explicit).expanduser().resolve()
     env = os.environ.get("T3PO_ROOT")
@@ -421,6 +436,6 @@ def find_workspace_root(explicit: str | Path | None = None, cwd: Path | None = N
         return Path(env).expanduser().resolve()
     cur = (cwd or Path.cwd()).resolve()
     for cand in (cur, *cur.parents):
-        if (cand / CONFIG_FILENAME).is_file():
+        if is_t3po_workspace(cand):
             return cand
     return default_workspace_root()

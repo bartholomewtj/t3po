@@ -92,7 +92,7 @@ Once set up, just ask your **`t3po`** router thread in plain English:
 ### Updating the engine
 ```bash
 git -C ~/.t3po/engine pull
-python3 -I ~/t3po-bots/bin/t3po.py upgrade   # Windows: python -I ...
+python3 -I ~/t3po-bots/bin/t3po.py upgrade   # Windows PowerShell: python -I "$HOME\t3po-bots\bin\t3po.py" upgrade
 ```
 
 ### Emergency pause (kill switch)
@@ -102,7 +102,7 @@ Create an empty file at `<workspace>/router/state/dispatch.disabled` to pause al
 
 ## Manual CLI quickstart (optional)
 
-If you prefer setting up manually instead of using your agent (use `python` on Windows, `python3` on macOS/Linux; in Windows `cmd.exe` replace `~` with `%USERPROFILE%`):
+If you prefer setting up manually instead of using your agent (use `python` on Windows, `python3` on macOS/Linux; on Windows replace `~` with `$HOME` in PowerShell or `%USERPROFILE%` in `cmd.exe`):
 
 ```bash
 git clone https://github.com/bartholomewtj/t3po.git ~/.t3po/engine

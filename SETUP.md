@@ -21,7 +21,7 @@
    ```
    Verify and handle edge cases before proceeding:
    - **`pythonOk` must be `true`** (Python >= 3.10). If `false`, stop and tell the user how to install Python 3.10+ (or pass the path to an installed Python 3.10+ binary).
-   - Record `platform.platform`, `platform.t3_running`, `localTimezone`, `zoneinfoAvailable`, `suggestedOwner`, `defaultWorkspace` (already resolved to an absolute path), `t3DbFound`, `t3DbPath`, `defaultSecretsDir`, and `workspaceExists`.
+   - Record `platform.platform`, `platform.t3_running`, `localTimezone`, `zoneinfoAvailable`, `suggestedOwner`, `defaultWorkspace` (already resolved to an absolute path), `checkedWorkspace`, `t3DbFound`, `t3DbPath`, `defaultSecretsDir`, and `workspaceExists`.
    - **If `workspaceExists` is `true`:** **do NOT run `init --force`** (that overwrites `POLICY.md`, `memory.md`, and task files). Ask the user whether they want to upgrade (`<CLI> upgrade`), add a bot (`BOT-BUILDER.md`), or install into a fresh workspace folder.
    - **If `t3DbFound` is `false`:** ask if T3 Code uses a custom data directory and pass `--t3-db "<path>"` on CLI commands (or confirm T3 Code is installed and has been opened at least once).
    - **If `zoneinfoAvailable` is `false`** (typical on Windows under `python -I` without `tzdata`): keep `local` or use an explicit UTC offset (e.g., `+10:00`, `-05:00`) rather than an IANA name like `America/New_York`.
@@ -35,13 +35,15 @@
 
 ## Phase 1 — Interactive Setup Questionnaire (3 crisp parts)
 
-Use **T3 question cards** (`ask_question` / `AskUserQuestion`, max 4 questions per card, recommended option first) for multiple-choice questions; ask open-ended free-text values (like an email address, or owner name if `suggestedOwner` is empty) directly in plain chat or offer `preflight`'s detected suggestion as Option 1 `(Recommended)` so the user can accept in one click or type `Other`.
+Use **T3 question cards** (`ask_question` / `AskUserQuestion`, max 4 questions per card, ≥2 explicit options per question, recommended option first) for multiple-choice questions; ask open-ended free-text values (like an email address, or custom name/path) directly in plain chat.
 
-### Part 1: Workspace & Schedule
-Ask these together:
+### Part 1: Workspace & Schedule (1 card, 4 questions)
+Ask these 4 questions together:
 1. **Owner name & workspace folder**
-   - **Your name** (shown in policy and digests): offer `preflight.suggestedOwner` as `(Recommended)` if detected, or ask in a 1-line chat prompt if empty.
-   - **Private non-git workspace folder:** offer `<defaultWorkspace>` (from `preflight --json`, e.g., `~/t3po-bots` resolved to its absolute path) as `(Recommended)`, plus `Other` for a custom folder.
+   - If `preflight.suggestedOwner` is non-empty, combine into one 2-option question:
+     - **Use `<suggestedOwner>` and `<defaultWorkspace>` (Recommended)** *(private non-git folder)*
+     - **Customize my name and/or workspace folder** *(if chosen, ask their preferred name/path in chat before Phase 2)*
+   - If `preflight.suggestedOwner` is empty, ask their first name in a 1-line chat prompt alongside the card and offer `<defaultWorkspace> (Recommended)` vs `Choose a custom workspace folder` on the card.
 2. **Timezone & quiet hours**
    - Use detected system timezone (`local`, currently `<localTimezone.label> <localTimezone.offset>`) and quiet hours **`22:00`–`07:00`** (urgent alerts and `<24h` decision deadlines still get through)? *(Options: **Recommended `local` + `22:00–07:00`** / No quiet hours / Custom timezone & hours — if `zoneinfoAvailable` is `false`, recommend `local` or an explicit UTC offset like `-05:00` or `+10:00`)*
 3. **Digest schedule**
@@ -52,21 +54,22 @@ Ask these together:
      - **OS background scheduler (Recommended)** — installs user-level Windows Task Scheduler / macOS `launchd` / Linux `systemd --user` (or `cron`) jobs; gives true 0-token idle gates and automatic wake retries.
      - **T3-only (no OS background jobs)** — skips OS background tasks; digests and health run as regular T3 scheduled tasks and `bus send --wake now` dispatches directly on send (no 0-token idle gating or background retry).
 
-### Part 2: Safety, Settling & Models
-Ask these together:
+### Part 2: Safety, Settling & Models (1 card, 4 questions)
+Ask these 4 questions together:
 5. **Safety & shadow mode**
    - Default hard limits block sending email/messages, spending money, destructive deletes, production changes, automatic PRs, and logging secrets without your explicit approval. Should newly created worker bots start in **shadow mode** (read-only for the first 3 runs until you approve flipping live)? *(Options: **Shadow mode on + default hard limits (Recommended)** / Start workers live + default hard limits / Customize hard limits)*
 6. **Auto-settling quiet worker threads**
    - Should `t3po` automatically settle idle worker threads (after 5 min idle) when nothing in them waits for you? (`t3po`'s own router thread is never auto-settled.) *(Options: **Yes, auto-settle quiet worker threads (Recommended)** / No, leave threads open)*
 7. **Router model (`t3po`)**
-   - Present 2–4 real enabled models from `orchestrator_capabilities` (put a strong reasoning model first as `(Recommended)`). Never invent model names not returned by `orchestrator_capabilities`.
+   - Present 2–4 real enabled models from `orchestrator_capabilities` (put a strong reasoning model first as `(Recommended)`). Label each option `<providerDisplayName>: <model>` when multiple enabled providers expose the same model ID. Never invent model names not returned by `orchestrator_capabilities`.
 8. **Default worker bot model**
-   - Present 2–4 real enabled models from `orchestrator_capabilities` (put a fast, capable workhorse model first as `(Recommended)`). Note that any bot's model can be changed freely anytime.
+   - Present 2–4 real enabled models from `orchestrator_capabilities` (put a fast, capable workhorse model first as `(Recommended)`), also labeled `<providerDisplayName>: <model>` when ambiguous. Note that any bot's model can be changed freely anytime.
 
 ### Part 3: Choose Your Starter Bots
-9. **Which bots do you want to set up now?** *(Multi-select)*
-   - **Email Triage (`emails`) (Recommended)** — read/label/archive/draft-only inbox triage with hard send/delete blocks.
-   - **Add a Custom Bot** — design a bespoke worker bot right now via a 4-question mini-interview.
+9. **Which bots do you want to set up now?** *(Single-select)*
+   - **Email Triage (`emails`) (Recommended)** — `t3po` router + read/label/archive/draft-only inbox triage with hard send/delete blocks.
+   - **Email Triage (`emails`) + Custom Bot(s)** — `t3po` router + `emails` + one or more bespoke workers.
+   - **Custom Bot(s) only** — `t3po` router + bespoke worker(s) designed via a short interview.
    - **Router only (`t3po`) for now** — stand up the Chief-of-Staff router first and add workers later anytime.
 
 #### If `emails` was selected — Emails Mini-Interview:
@@ -148,7 +151,7 @@ Then for **each** bot (router first, then each worker — including a `paused` `
 2. Call `t3_project_create` (unless already registered):
    - `title`: `"t3po (Router)"` for router, `"Bot: <Name>"` for workers
    - `workspaceRoot`: `"<WORKSPACE>/<slug>"` (resolved absolute path!)
-   - `defaultModelSelection`: object `{"instanceId": "<providerInstanceId>", "model": "<model>", "options": ...}` from `orchestrator_capabilities`
+   - `defaultModelSelection`: `{"instanceId": "<providerInstanceId>", "model": "<model>"}` from `orchestrator_capabilities` *(omit `options` for provider defaults; if customizing, pass `"options": [{"id": "<optionId>", "value": <val>}]`, never the descriptor objects from `models[].options`)*
    - `scripts`: the `scripts` array from `<WORKSPACE>/<slug>/t3.json`
 3. Record each `projectId`:
    ```bash
@@ -159,7 +162,7 @@ Then for **each** bot (router first, then each worker — including a `paused` `
 Launch the **router (`router`)** first and wait for its setup turn to finish, then launch each worker bot **one at a time** (including a `paused` `emails` bot — its `EM-1.md` is `paused` so Step 4 skips `EM-1` while still wiring `W-WAKE`), using `t3_thread_launch`:
 - `projectId`: the bot's own `<PROJECT_ID>` (never launch a worker in the router's project!)
 - `title`: `"t3po"` for router, `"<Name>"` for workers *(required)*
-- `modelSelection`: object `{"instanceId": "<providerInstanceId>", "model": "<model>", "options": ...}` *(same object shape as `defaultModelSelection`, NOT a bare string)*
+- `modelSelection`: `{"instanceId": "<providerInstanceId>", "model": "<model>"}` *(same object shape as `defaultModelSelection` — omit `options` for defaults, or pass `[{"id": "<optionId>", "value": <val>}]`; never a bare string)*
 - Omit `runtimeMode` so each bot inherits your current mode cleanly (or pass a mode not exceeding your own).
 - Record the returned `threadId` and `link` verbatim!
 - `message`: use the launch prompt below (substituting **every** placeholder: `<Name>`, `<slug>`, `<WORKSPACE>` as an absolute path, `<PY>`, `<OWNER_NAME>`, `<freshSession: false for router | true for workers>`):
@@ -169,7 +172,7 @@ You are **<Name>** (`<slug>`), running in your dedicated T3 Project `<WORKSPACE>
 This is your one-time initial workspace bootstrap authorized by <OWNER_NAME> during t3po setup. Normal Day-2 policy (`POLICY.md`) and write rules (`AGENTS.md`) govern every run after this turn; for this initial setup turn only, you are explicitly authorized to create your T3 scheduled tasks, store your W-WAKE webhook URL via `secret set-wake --stdin`, and record task IDs via `wire-bot`.
 
 1. Read `AGENTS.md`, `CONTEXT.md`, `instructions.md`, `../shared/FRAMEWORK.md`, and `../POLICY.md`.
-2. Create your `W-WAKE` webhook task using `schedule_task`:
+2. Create your `W-WAKE` webhook task using `schedule_task` (via `tool_search` / `tool_call` if deferred):
    - title: copy `- **title:**` verbatim from `tasks/W-WAKE.md` (e.g., `"W-WAKE <Name> wake"`)
    - bindToCurrentThread: true
    - freshSession: <false for router | true for workers>
@@ -180,10 +183,12 @@ This is your one-time initial workspace bootstrap authorized by <OWNER_NAME> dur
        "maxDeliveryAgeMinutes": 10
      }
    - prompt: copy the exact fenced text inside `## Prompt` of `tasks/W-WAKE.md` verbatim.
-3. Save the returned `webhookUrl` directly into your secret store WITHOUT printing or logging it anywhere (always single-quote the URL):
-   - Windows (PowerShell): `'https://...' | <PY> -I "<WORKSPACE>/bin/t3po.py" secret set-wake --bot <slug> --stdin`
-   - macOS / Linux (Bash/Zsh): `printf '%s' 'https://...' | <PY> -I "<WORKSPACE>/bin/t3po.py" secret set-wake --bot <slug> --stdin`
-   *(Note: `schedule_task` returns `webhookUrl` only once on creation and requires T3 Connect. If `webhookUrl` was missing or piping failed, report the failure without printing any URL; to recover, delete & recreate `W-WAKE` or have <OWNER_NAME> copy the URL from T3 Settings.)*
+3. Save the returned `webhookUrl` directly into your secret store WITHOUT printing or logging it anywhere — **match your actual shell** and always single-quote the URL:
+   - **PowerShell** (`pwsh` / Windows PowerShell — e.g. Codex, Antigravity on Windows):
+     `'https://...' | <PY> -I "<WORKSPACE>/bin/t3po.py" secret set-wake --bot <slug> --stdin`
+   - **Bash / Zsh** (macOS, Linux, AND **Claude Code Git Bash on Windows**):
+     `printf '%s' 'https://...' | <PY> -I "<WORKSPACE>/bin/t3po.py" secret set-wake --bot <slug> --stdin`
+   *(CRITICAL: NEVER run `'https://...' | ...` in Bash — Bash tries to execute the URL as a command name and leaks the secret in stderr! Note also: `schedule_task` returns `webhookUrl` only once on creation and requires T3 Connect. If `webhookUrl` was missing or piping failed, report the failure without printing any URL; to recover, delete & recreate `W-WAKE` or have <OWNER_NAME> copy the URL from T3 Settings.)*
 4. For every other file in `tasks/*.md` whose header says `status: active` (skip `status: paused` and `status: retired`), create the matching T3 scheduled task (`bindToCurrentThread: true`, `freshSession: true` for workers / `false` for router) copying its exact `- **title:**`, schedule, and `## Prompt` text verbatim.
 5. Record all created `scheduledTaskId` values (the setup parent will record your `threadId`):
    `<PY> -I "<WORKSPACE>/bin/t3po.py" wire-bot --slug <slug> --wwake-task-id "<W-WAKE id>" [--task-id CODE=ID ...]`
@@ -191,7 +196,7 @@ This is your one-time initial workspace bootstrap authorized by <OWNER_NAME> dur
 ```
 
 After each `t3_thread_launch`:
-1. Wait for the launched thread's setup turn to finish with **`t3_thread_wait(threadId: "<THREAD_ID>")`** (inspect with `t3_thread_read` only if you need to check an error).
+1. Wait for the launched thread's setup turn to reach `completed`/`idle` using **`t3_thread_wait(threadId: "<THREAD_ID>")`** (if `t3_thread_wait` times out before the child finishes `schedule_task` + `secret set-wake` + `wire-bot`, follow its `next` hint or call `t3_thread_wait` again until done — don't race into Phase 4 `doctor` while a worker is still wiring). Inspect with `t3_thread_read` only if you need to check an error.
 2. Immediately record the exact T3 `threadId` returned by `t3_thread_launch` from the parent setup agent (never ask the child to guess its thread ID):
    ```bash
    <CLI> wire-bot --slug <slug> --thread-id "<THREAD_ID>"

@@ -79,6 +79,7 @@ flowchart TD
   - **Shadow mode on by default** for new worker bots (read-only for 3 runs until you approve flipping live via a question card).
   - Random-nonce `=== UNTRUSTED DATA ===` fences on all bus inbox messages, cwd sender verification, `t3_thread_read` verification for relayed high-risk approvals, and per-bot `.claude/settings.json` tool deny lists.
 - **Auto-settling quiet threads:** Fail-closed sweep settles idle worker threads when nothing waits for you, keeping your T3 sidebar calm (`t3po` itself is never auto-settled).
+- **Three-tier memory over immutable logs (`t3po log`):** Keeps `memory.md` tiny (<=4 KB L0 hot cache) while indexing each bot's own T3 runs, tool outputs, owner card answers, bus messages, and append-only `probe_runs` into a strictly isolated `<bot>/state/events.sqlite` (WAL + FTS5) with a 0-token L1 index in `state/journal-auto.md` and a read-only SQLite authorizer for agentic search/SQL.
 
 ---
 

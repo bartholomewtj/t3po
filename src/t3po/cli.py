@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import __version__, botd, bus, dashboard, dispatch, platform_ops, scaffold, scheduler, tracker
+from . import __version__, botd, bus, dashboard, dispatch, memlog, platform_ops, scaffold, scheduler, tracker
 from .config import find_workspace_root, load_config, router_slug as cfg_router_slug, secrets_dir_for
 from .core import ensure_utf8_stdio, flag, normalize_hhmm
 
@@ -268,6 +268,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sn = botd_sub.add_parser("snapshot", parents=[common], help="Generate <bot>/state/journal-auto.md")
     p_sn.add_argument("--bot", required=True)
     p_sn.add_argument("--hook-output", action="store_true")
+    p_sn.add_argument("--no-sync", action="store_true", help="Skip memlog sync")
     p_sn.add_argument("--json", action="store_true")
 
     p_sna = botd_sub.add_parser("snapshot-all", parents=[common], help="Refresh journal-auto.md for all registered bots")
@@ -304,6 +305,45 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--input", required=True)
     p_tr.add_argument("--output", required=True)
     p_tr.add_argument("--title", default=None)
+
+    # log (per-bot L2 immutable event log + FTS5/SQL search)
+    p_log = sub.add_parser("log", parents=[common], help="Per-bot isolated event log (L2) sync, describe, FTS5 search, read, and read-only SQL")
+    log_sub = p_log.add_subparsers(dest="log_cmd", required=True)
+
+    p_lsy = log_sub.add_parser("sync", parents=[common], help="Incrementally sync T3/bus/probe/archive history into per-bot events.sqlite")
+    p_lsy.add_argument("--bot", default="")
+    p_lsy.add_argument("--all", action="store_true")
+    p_lsy.add_argument("--json", action="store_true")
+
+    p_lds = log_sub.add_parser("describe", parents=[common], help="Show event counts, sources, types, schema, and date range")
+    p_lds.add_argument("--bot", default="")
+    p_lds.add_argument("--json", action="store_true")
+
+    p_lse = log_sub.add_parser("search", parents=[common], help="Full-text FTS5 search over a bot's immutable event log")
+    p_lse.add_argument("query")
+    p_lse.add_argument("--bot", default="")
+    p_lse.add_argument("--source", default="")
+    p_lse.add_argument("--type", dest="event_type", default="")
+    p_lse.add_argument("--since", default="")
+    p_lse.add_argument("--until", default="")
+    p_lse.add_argument("--limit", type=int, default=20)
+    p_lse.add_argument("--raw-fts", action="store_true")
+    p_lse.add_argument("--json", action="store_true")
+
+    p_lrd = log_sub.add_parser("read", parents=[common], help="Read verbatim events by run_id, seq window, or recent count")
+    p_lrd.add_argument("--bot", default="")
+    p_lrd.add_argument("--run", dest="run_id", default="")
+    p_lrd.add_argument("--seq", type=int, default=None)
+    p_lrd.add_argument("--window", type=int, default=5)
+    p_lrd.add_argument("--recent", type=int, default=None)
+    p_lrd.add_argument("--source", default="")
+    p_lrd.add_argument("--json", action="store_true")
+
+    p_lqu = log_sub.add_parser("query", parents=[common], help="Run a strictly read-only SQL SELECT on a bot's events.sqlite")
+    p_lqu.add_argument("sql")
+    p_lqu.add_argument("--bot", default="")
+    p_lqu.add_argument("--limit", type=int, default=50)
+    p_lqu.add_argument("--json", action="store_true")
 
     # scheduler
     p_sch = sub.add_parser("scheduler", parents=[common], help="Install, inspect, enable, disable, or remove OS background jobs")
@@ -609,7 +649,7 @@ def main(argv: list[str] | None = None) -> int:
                 data = botd.collect_status(root, db_path=t3_db)
                 if not a.no_write:
                     botd.persist_status(root, data)
-                    botd.snapshot_all_bots(root)
+                    botd.snapshot_all_bots(root, t3_db=t3_db)
                 if a.json:
                     _print_json(data)
                 else:
@@ -671,7 +711,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0 if drift["driftCount"] == 0 else botd.DRIFT_EXIT
 
             if a.botd_cmd == "snapshot":
-                res = botd.write_snapshot(root, a.bot, hook_output=a.hook_output)
+                res = botd.write_snapshot(root, a.bot, hook_output=a.hook_output, sync_memlog=not a.no_sync, t3_db=t3_db)
                 if a.hook_output:
                     _print_json(res["hookJson"])
                 elif a.json:
@@ -681,11 +721,104 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
 
             if a.botd_cmd == "snapshot-all":
-                res = botd.snapshot_all_bots(root)
+                res = botd.snapshot_all_bots(root, t3_db=t3_db)
                 if a.json:
                     _print_json(res)
                 else:
                     print(f"Refreshed {len(res)} snapshot(s)")
+                return 0
+
+        if a.cmd == "log":
+            cfg = load_config(root)
+            rslug = cfg_router_slug(cfg)
+            if a.log_cmd == "sync":
+                if a.all:
+                    cwd_bot = memlog.detect_cwd_bot(root, cfg)
+                    if cwd_bot is not None and cwd_bot != rslug:
+                        raise memlog.MemlogError(f"worker folder {cwd_bot!r} cannot run --all; use --bot {cwd_bot}")
+                    res = memlog.sync_all(root, t3_db=t3_db)
+                    if a.json:
+                        _print_json(res)
+                    else:
+                        for item in res:
+                            w = sum(item["written"].values())
+                            print(f"{item['bot']:15} | events={item['totals']['events']:5} | runs={item['totals']['runs']:4} | +{w} updated")
+                else:
+                    slug = memlog.resolve_and_verify_bot(root, a.bot or None)
+                    res = memlog.sync_bot(root, slug, t3_db=t3_db)
+                    if a.json:
+                        _print_json(res)
+                    else:
+                        w = sum(res["written"].values())
+                        print(f"{res['bot']}: events={res['totals']['events']}, runs={res['totals']['runs']} (+{w} updated)")
+                return 0
+
+            slug = memlog.resolve_and_verify_bot(root, a.bot or None)
+            if a.log_cmd == "describe":
+                res = memlog.describe_bot(root, slug)
+                if a.json:
+                    _print_json(res)
+                else:
+                    dr = res["dateRange"]
+                    print(f"Event log for `{slug}` ({res['dbPath']})")
+                    print(f"  Total: {res['totalEvents']} events, {res['totalRuns']} runs | FTS5: {res['fts5Enabled']} | Last sync: {res['lastSyncAt']}")
+                    print(f"  Span:  {dr['earliest'] or '?'} .. {dr['latest'] or '?'}")
+                    print(f"  Sources: {res['bySource']}")
+                    print(f"  Top types: {res['byEventType']}")
+                return 0
+
+            if a.log_cmd == "search":
+                res = memlog.search_events(
+                    root,
+                    slug,
+                    a.query,
+                    source=a.source or None,
+                    event_type=a.event_type or None,
+                    since=a.since or None,
+                    until=a.until or None,
+                    limit=a.limit,
+                    raw_fts=a.raw_fts,
+                )
+                if a.json:
+                    _print_json(res)
+                else:
+                    blocks = [
+                        f"seq={h['seq']} | {memlog.fmt_local_short(h['occurred_at'], cfg)} | {h['source']}/{h['event_type']} | bot={h['bot']} | actor={h['actor']} | run={h['run_id'] or '-'}\n"
+                        f"Title: {h['title']}\nSnippet: {h['snippet']}"
+                        for h in res["hits"]
+                    ]
+                    print(memlog.format_fenced_text(f"Search `{slug}` for {a.query!r}: {res['count']} hit(s)", blocks))
+                return 0
+
+            if a.log_cmd == "read":
+                res = memlog.read_events(
+                    root,
+                    slug,
+                    run_id=a.run_id or None,
+                    seq=a.seq,
+                    window=a.window,
+                    recent=a.recent,
+                    source=a.source or None,
+                )
+                if a.json:
+                    _print_json(res)
+                else:
+                    blocks = [
+                        f"seq={e['seq']} | {memlog.fmt_local_short(e['occurred_at'], cfg)} | {e['source']}/{e['event_type']} | bot={e['bot']} | actor={e['actor']} | run={e['run_id'] or '-'}\n"
+                        f"Title: {e['title']}\n{e['body']}"
+                        for e in res["events"]
+                    ]
+                    print(memlog.format_fenced_text(f"Read `{slug}` ({res['mode']}): {res['count']} event(s)", blocks))
+                return 0
+
+            if a.log_cmd == "query":
+                res = memlog.query_events(root, slug, a.sql, limit=a.limit)
+                if a.json:
+                    _print_json(res)
+                else:
+                    blocks = [json.dumps(row, ensure_ascii=False, default=str) for row in res["rows"]]
+                    suffix = " (truncated)" if res["truncated"] else ""
+                    print(memlog.format_fenced_text(f"SQL `{slug}`: {res['count']} row(s){suffix}", blocks))
                 return 0
 
         if a.cmd == "dispatch":
@@ -722,7 +855,7 @@ def main(argv: list[str] | None = None) -> int:
                 if not a.preflight:
                     botd.persist_status(root, st_data, state_dir=out_dir)
                     if out_dir is None:
-                        botd.snapshot_all_bots(root)
+                        botd.snapshot_all_bots(root, t3_db=t3_db)
             res = dashboard.render_dashboard(
                 root,
                 title=title,
@@ -762,7 +895,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         return 0
-    except bus.BusError as e:
+    except (bus.BusError, memlog.MemlogError) as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return e.exit_code
     except (ValueError, FileExistsError, RuntimeError, OSError, subprocess.CalledProcessError, sqlite3.Error) as e:

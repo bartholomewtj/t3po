@@ -976,7 +976,7 @@ def health_gate(
     )
     if not dry_run:
         botd.persist_status(r, data, record_settle=True)
-        botd.snapshot_all_bots(r, now=t)
+        botd.snapshot_all_bots(r, now=t, t3_db=t3_db)
     cands = botd.compute_settle_candidates(r, data, now=t) if data.get("dbConnected") and not data.get("busError") else []
 
     prev_base: dict[str, Any] = {}

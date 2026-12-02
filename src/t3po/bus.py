@@ -8,8 +8,10 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import random
 import secrets
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any
 
@@ -43,79 +45,118 @@ VALID_WAKES = ("now", "digest", "passive")
 VALID_PRIORITIES = ("urgent", "normal", "low")
 VALID_STATUSES = ("pending", "woken", "acked", "blocked", "dead")
 
-SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS messages (
-    id                TEXT PRIMARY KEY,
-    created_at        TEXT NOT NULL,
-    from_bot          TEXT NOT NULL,
-    to_bot            TEXT NOT NULL,
-    kind              TEXT NOT NULL CHECK (kind IN ('task','reply','alert','fyi','gate','settled')),
-    wake_class        TEXT NOT NULL CHECK (wake_class IN ('now','digest','passive')),
-    priority          TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('urgent','normal','low')),
-    recipe            TEXT,
-    reply_to          TEXT,
-    needs_owner       INTEGER NOT NULL DEFAULT 0,
-    deadline_at       TEXT,
-    owner_view        INTEGER NOT NULL DEFAULT 0,
-    owner_approval    TEXT,
-    shadow            INTEGER NOT NULL DEFAULT 0,
-    dedupe_key        TEXT,
-    revision          INTEGER NOT NULL DEFAULT 1,
-    not_before        TEXT NOT NULL,
-    subject           TEXT NOT NULL,
-    headline          TEXT,
-    body              TEXT NOT NULL,
-    status            TEXT NOT NULL DEFAULT 'pending'
-                      CHECK (status IN ('pending','woken','acked','blocked','dead')),
-    claim_token       TEXT,
-    claim_expires_at  TEXT,
-    wake_attempts     INTEGER NOT NULL DEFAULT 0,
-    last_attempt_at   TEXT,
-    acked_at          TEXT,
-    ack_reason        TEXT,
-    digest_slot       TEXT
-);
+SCHEMA_STMTS: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS messages (
+        id                TEXT PRIMARY KEY,
+        created_at        TEXT NOT NULL,
+        from_bot          TEXT NOT NULL,
+        to_bot            TEXT NOT NULL,
+        kind              TEXT NOT NULL CHECK (kind IN ('task','reply','alert','fyi','gate','settled')),
+        wake_class        TEXT NOT NULL CHECK (wake_class IN ('now','digest','passive')),
+        priority          TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('urgent','normal','low')),
+        recipe            TEXT,
+        reply_to          TEXT,
+        needs_owner       INTEGER NOT NULL DEFAULT 0,
+        deadline_at       TEXT,
+        owner_view        INTEGER NOT NULL DEFAULT 0,
+        owner_approval    TEXT,
+        shadow            INTEGER NOT NULL DEFAULT 0,
+        dedupe_key        TEXT,
+        revision          INTEGER NOT NULL DEFAULT 1,
+        not_before        TEXT NOT NULL,
+        subject           TEXT NOT NULL,
+        headline          TEXT,
+        body              TEXT NOT NULL,
+        status            TEXT NOT NULL DEFAULT 'pending'
+                          CHECK (status IN ('pending','woken','acked','blocked','dead')),
+        claim_token       TEXT,
+        claim_expires_at  TEXT,
+        wake_attempts     INTEGER NOT NULL DEFAULT 0,
+        last_attempt_at   TEXT,
+        acked_at          TEXT,
+        ack_reason        TEXT,
+        digest_slot       TEXT
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_msg_dispatch ON messages (status, wake_class, not_before, priority)",
+    "CREATE INDEX IF NOT EXISTS idx_msg_inbox    ON messages (to_bot, status, wake_class, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_msg_digest   ON messages (to_bot, wake_class, digest_slot, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_msg_dedupe   ON messages (to_bot, from_bot, dedupe_key, status)",
+    "CREATE INDEX IF NOT EXISTS idx_msg_settle   ON messages (from_bot, to_bot, created_at) WHERE owner_view = 1 OR needs_owner = 1",
+    """CREATE TABLE IF NOT EXISTS wake_reservations (
+        bot               TEXT PRIMARY KEY,
+        attempt_id        TEXT NOT NULL UNIQUE,
+        urgency           TEXT NOT NULL CHECK (urgency IN ('urgent','normal')),
+        reserved_at       TEXT NOT NULL,
+        expires_at        TEXT NOT NULL,
+        http_status       TEXT
+    )""",
+    """CREATE TABLE IF NOT EXISTS probe_state (
+        probe_id             TEXT PRIMARY KEY,
+        bot                  TEXT NOT NULL,
+        expected_cadence_min INTEGER NOT NULL,
+        last_run_at          TEXT NOT NULL,
+        last_status          TEXT NOT NULL CHECK (last_status IN ('ok','warn','alert','error')),
+        last_summary         TEXT NOT NULL,
+        baseline_json        TEXT NOT NULL DEFAULT '{}',
+        last_alert_hash      TEXT,
+        last_alert_at        TEXT,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0
+    )""",
+    """CREATE TABLE IF NOT EXISTS probe_runs (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        probe_id        TEXT NOT NULL,
+        bot             TEXT NOT NULL,
+        ran_at          TEXT NOT NULL,
+        status          TEXT NOT NULL CHECK (status IN ('ok','warn','alert','error')),
+        summary         TEXT NOT NULL,
+        metrics_json    TEXT NOT NULL DEFAULT '{}',
+        alert_emitted   INTEGER NOT NULL DEFAULT 0,
+        alert_msg_id    TEXT
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_probe_runs_bot_time ON probe_runs (bot, ran_at)",
+    "CREATE INDEX IF NOT EXISTS idx_probe_runs_pid_time ON probe_runs (probe_id, ran_at)",
+    """CREATE TABLE IF NOT EXISTS wake_log (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        bot             TEXT NOT NULL,
+        triggered_at    TEXT NOT NULL,
+        urgency         TEXT NOT NULL,
+        attempt_id      TEXT,
+        outcome         TEXT NOT NULL,
+        detail          TEXT
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_wake_bot_time ON wake_log (bot, triggered_at)",
+)
 
-CREATE INDEX IF NOT EXISTS idx_msg_dispatch ON messages (status, wake_class, not_before, priority);
-CREATE INDEX IF NOT EXISTS idx_msg_inbox    ON messages (to_bot, status, wake_class, created_at);
-CREATE INDEX IF NOT EXISTS idx_msg_digest   ON messages (to_bot, wake_class, digest_slot, created_at);
-CREATE INDEX IF NOT EXISTS idx_msg_dedupe   ON messages (to_bot, from_bot, dedupe_key, status);
-CREATE INDEX IF NOT EXISTS idx_msg_settle   ON messages (from_bot, to_bot, created_at) WHERE owner_view = 1 OR needs_owner = 1;
+SCHEMA_SQL = ";\n".join(SCHEMA_STMTS) + ";\n"
 
-CREATE TABLE IF NOT EXISTS wake_reservations (
-    bot               TEXT PRIMARY KEY,
-    attempt_id        TEXT NOT NULL UNIQUE,
-    urgency           TEXT NOT NULL CHECK (urgency IN ('urgent','normal')),
-    reserved_at       TEXT NOT NULL,
-    expires_at        TEXT NOT NULL,
-    http_status       TEXT
-);
+MESSAGES_FTS_STMTS: tuple[str, ...] = (
+    """CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+        subject,
+        headline,
+        body,
+        from_bot,
+        to_bot,
+        content='messages',
+        content_rowid='rowid',
+        tokenize='porter unicode61'
+    )""",
+    """CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+        INSERT INTO messages_fts(rowid, subject, headline, body, from_bot, to_bot)
+        VALUES (new.rowid, new.subject, COALESCE(new.headline, ''), new.body, new.from_bot, new.to_bot);
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+        INSERT INTO messages_fts(messages_fts, rowid, subject, headline, body, from_bot, to_bot)
+        VALUES ('delete', old.rowid, old.subject, COALESCE(old.headline, ''), old.body, old.from_bot, old.to_bot);
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF subject, headline, body, from_bot, to_bot ON messages BEGIN
+        INSERT INTO messages_fts(messages_fts, rowid, subject, headline, body, from_bot, to_bot)
+        VALUES ('delete', old.rowid, old.subject, COALESCE(old.headline, ''), old.body, old.from_bot, old.to_bot);
+        INSERT INTO messages_fts(rowid, subject, headline, body, from_bot, to_bot)
+        VALUES (new.rowid, new.subject, COALESCE(new.headline, ''), new.body, new.from_bot, new.to_bot);
+    END""",
+)
 
-CREATE TABLE IF NOT EXISTS probe_state (
-    probe_id             TEXT PRIMARY KEY,
-    bot                  TEXT NOT NULL,
-    expected_cadence_min INTEGER NOT NULL,
-    last_run_at          TEXT NOT NULL,
-    last_status          TEXT NOT NULL CHECK (last_status IN ('ok','warn','alert','error')),
-    last_summary         TEXT NOT NULL,
-    baseline_json        TEXT NOT NULL DEFAULT '{}',
-    last_alert_hash      TEXT,
-    last_alert_at        TEXT,
-    consecutive_failures INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS wake_log (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    bot             TEXT NOT NULL,
-    triggered_at    TEXT NOT NULL,
-    urgency         TEXT NOT NULL,
-    attempt_id      TEXT,
-    outcome         TEXT NOT NULL,
-    detail          TEXT
-);
-
-CREATE INDEX IF NOT EXISTS idx_wake_bot_time ON wake_log (bot, triggered_at);
-"""
+BUS_SCHEMA_VERSION = 2
 
 
 class BusError(Exception):
@@ -133,20 +174,52 @@ def connect(path: Path | str, *, readonly: bool = False) -> sqlite3.Connection |
     if readonly:
         return open_sqlite_ro(p, timeout=5.0, allow_query_only_rw=True)
     p.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(p), timeout=5.0, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    try:
-        conn.execute("PRAGMA busy_timeout = 5000")
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA synchronous = NORMAL")
-        conn.execute("PRAGMA foreign_keys = ON")
-        if int(conn.execute("PRAGMA user_version").fetchone()[0]) < 1:
-            conn.executescript(SCHEMA_SQL)
-            conn.execute("PRAGMA user_version = 1")
-    except BaseException:
-        conn.close()
-        raise
-    return conn
+    last_err: Exception | None = None
+    for attempt in range(8):
+        conn = sqlite3.connect(str(p), timeout=5.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA foreign_keys = ON")
+            if int(conn.execute("PRAGMA user_version").fetchone()[0]) < BUS_SCHEMA_VERSION:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    if int(conn.execute("PRAGMA user_version").fetchone()[0]) < BUS_SCHEMA_VERSION:
+                        for stmt in SCHEMA_STMTS:
+                            conn.execute(stmt)
+                        opts = {r[0].upper() for r in conn.execute("PRAGMA compile_options").fetchall()}
+                        if any("FTS5" in o for o in opts):
+                            had_fts = conn.execute(
+                                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages_fts'"
+                            ).fetchone() is not None
+                            conn.execute("DROP TRIGGER IF EXISTS messages_fts_au")
+                            for stmt in MESSAGES_FTS_STMTS:
+                                conn.execute(stmt)
+                            if not had_fts and conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is not None:
+                                conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
+                        conn.execute(f"PRAGMA user_version = {BUS_SCHEMA_VERSION}")
+                    conn.execute("COMMIT")
+                except BaseException:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                    raise
+            return conn
+        except sqlite3.OperationalError as e:
+            conn.close()
+            if "locked" in str(e).lower() and attempt < 7:
+                last_err = e
+                time.sleep(0.02 + random.uniform(0.01, 0.06) * (attempt + 1))
+                continue
+            raise
+        except BaseException:
+            conn.close()
+            raise
+    assert last_err is not None
+    raise last_err
 
 
 def known_bot_folders(root: Path, cfg: dict[str, Any] | None = None) -> set[str]:
@@ -320,7 +393,7 @@ def _refresh_snapshot_best_effort(bot_slug: str, root: Path) -> None:
     try:
         from . import botd
 
-        botd.write_snapshot(root, bot_slug)
+        botd.write_snapshot(root, bot_slug, sync_memlog=False)
     except Exception:  # noqa: BLE001
         pass
 
@@ -1012,6 +1085,21 @@ def probe_commit(
                 refresh_snapshot=False,
                 conn=c,
             )
+        c.execute(
+            """INSERT INTO probe_runs (
+                   probe_id, bot, ran_at, status, summary, metrics_json, alert_emitted, alert_msg_id
+               ) VALUES (?,?,?,?,?,?,?,?)""",
+            (
+                probe_id,
+                bot.lower(),
+                now_iso,
+                status,
+                summary,
+                base_str,
+                1 if emitted else 0,
+                emitted["id"] if emitted else None,
+            ),
+        )
         c.execute("COMMIT")
     except BaseException:
         try:

@@ -848,6 +848,13 @@ One job: triage `{email_address or "(configure email address)"}` — label, arch
 - `state/last-run.md`, `state/journal.md`, `memory.md`
 """
 
+    default_triage = (
+        "- Label routine receipts/newsletters and archive once filed.\n"
+        "- Star personal messages, bills, action items, and upcoming appointments.\n"
+        "- Escalate security alerts, unexpected charges, and deadlines within 24h as `--priority urgent`."
+    )
+    triage_block = triage_rules.strip() if triage_rules.strip() else default_triage
+
     instructions_md = f"""# {name} (`{slug}`): instructions
 
 - **Mailbox:** `{email_address or "(not set yet)"}`
@@ -867,7 +874,7 @@ One job: triage `{email_address or "(configure email address)"}` — label, arch
 - **Note for non-Claude providers:** `.claude/settings.json` hard-deny rules are enforced on Claude Code; on Codex/Antigravity these policy rules are your hard boundary — never invoke any send/delete/trash/spam tool.
 
 ## Triage rules ({owner}'s preferences)
-{triage_rules.strip() if triage_rules.strip() else "- Label routine receipts/newsletters and archive once filed.\n- Star personal messages, bills, action items, and upcoming appointments.\n- Escalate security alerts, unexpected charges, and deadlines within 24h as `--priority urgent`."}
+{triage_block}
 
 ## Mail connector notes
 - Tool hint: `{read_hint}`

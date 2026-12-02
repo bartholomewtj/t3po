@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.venv/
+venv/
+
+# Local session & editor state
+STATE.md
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak
+.idea/
+.vscode/
+
+# Never commit secrets or personal workspaces if created here by mistake
+.env
+.env.*
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

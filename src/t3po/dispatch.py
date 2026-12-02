@@ -1,0 +1,1108 @@
+"""Admission-gated wake dispatcher, zero-token digest-gate, and daily health-gate for t3po."""
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import http.client
+import json
+import socket
+import sqlite3
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any
+
+from . import __version__, botd, bus, platform_ops, t3db
+from .config import (
+    load_config,
+    now_local,
+    router_slug as cfg_router_slug,
+    router_state_dir,
+    secrets_dir_for,
+    to_local_dt,
+)
+from .core import fmt_utc, parse_iso, parse_registry, read_text
+
+RETRY_BACKOFF_MIN = (10, 20, 40)
+FAIL_BACKOFF_MIN = (2, 5, 10)
+PROBE_STALE_FACTOR = 1.5
+USER_AGENT = f"t3po/{__version__}"
+
+_AMBIGUOUS_EXC = (
+    TimeoutError,
+    socket.timeout,
+    http.client.RemoteDisconnected,
+    http.client.IncompleteRead,
+    http.client.BadStatusLine,
+    http.client.HTTPException,
+    ConnectionResetError,
+    BrokenPipeError,
+)
+
+
+def _parse_hhmm(val: str | int, default_h: int) -> tuple[int, int]:
+    if isinstance(val, int):
+        return max(0, min(23, val)), 0
+    s = str(val or "").strip()
+    if ":" in s:
+        p = s.split(":", 1)
+        try:
+            return max(0, min(23, int(p[0]))), max(0, min(59, int(p[1])))
+        except ValueError:
+            pass
+    try:
+        return max(0, min(23, int(s))), 0
+    except ValueError:
+        return default_h, 0
+
+
+def is_quiet_hours(t: dt.datetime, cfg: dict[str, Any]) -> bool:
+    adm = cfg.get("admission") or {}
+    if not adm.get("quiet_hours_enabled", True):
+        return False
+    local_t = to_local_dt(t, cfg)
+    fh, fm = _parse_hhmm(adm.get("quiet_from", "22:00"), 22)
+    uh, um = _parse_hhmm(adm.get("quiet_until", "07:00"), 7)
+    cur = local_t.hour * 60 + local_t.minute
+    start = fh * 60 + fm
+    end = uh * 60 + um
+    if start == end:
+        return False
+    if start > end:
+        return cur >= start or cur < end
+    return start <= cur < end
+
+
+def next_quiet_end(t: dt.datetime, cfg: dict[str, Any]) -> dt.datetime:
+    adm = cfg.get("admission") or {}
+    local_t = to_local_dt(t, cfg)
+    uh, um = _parse_hhmm(adm.get("quiet_until", "07:00"), 7)
+    # Build wall-clock candidate cleanly in local timezone (preserving DST rules on next day).
+    target_date = local_t.date()
+    if (local_t.hour, local_t.minute) >= (uh, um):
+        target_date = target_date + dt.timedelta(days=1)
+    naive = dt.datetime(target_date.year, target_date.month, target_date.day, uh, um, 0)
+    tz_name = str(cfg.get("timezone") or "local").strip()
+    if not tz_name or tz_name.lower() == "local":
+        return naive.astimezone()
+    return naive.replace(tzinfo=local_t.tzinfo)
+
+
+def concurrency_cap_for(t: dt.datetime, cfg: dict[str, Any]) -> int:
+    adm = cfg.get("admission") or {}
+    base = int(adm.get("concurrency_cap", 2))
+    windows = adm.get("concurrency_windows") or []
+    if not windows:
+        return base
+    local_t = to_local_dt(t, cfg)
+    # Python weekday: Mon=0..Sun=6; allow ISO/JS weekday (Sun=0..Sat=6) via "sun".."sat" or 0..6 (Sun=0)
+    js_wday = (local_t.weekday() + 1) % 7
+    cur = local_t.hour * 60 + local_t.minute
+    for w in windows:
+        if not isinstance(w, dict):
+            continue
+        wd = w.get("weekday")
+        if wd is not None and int(wd) != js_wday:
+            continue
+        fh, fm = _parse_hhmm(w.get("from", "00:00"), 0)
+        uh, um = _parse_hhmm(w.get("until", "23:59"), 23)
+        if fh * 60 + fm <= cur <= uh * 60 + um:
+            return int(w.get("cap", base))
+    return base
+
+
+def default_post(url: str, payload: dict[str, Any], timeout: int = 20) -> tuple[str, str]:
+    """POST opaque JSON payload to T3 webhook relay. Never exposes URL or secret in detail."""
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        body,
+        {"Content-Type": "application/json", "User-Agent": USER_AGENT},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            status = getattr(r, "status", 200)
+            if 200 <= status < 300:
+                return "ok", str(status)
+            return "rejected", f"http {status}"
+    except urllib.error.HTTPError as e:
+        code = e.code
+        try:
+            e.close()
+        except Exception:  # noqa: BLE001
+            pass
+        return "rejected", f"http {code}"
+    except _AMBIGUOUS_EXC as e:
+        return "ambiguous", type(e).__name__
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, _AMBIGUOUS_EXC):
+            return "ambiguous", type(e.reason).__name__
+        return "rejected", f"urlerror {type(e.reason).__name__}"
+    except OSError as e:
+        return "rejected", f"oserror {type(e).__name__}"
+
+
+def _log_wake(
+    conn: sqlite3.Connection,
+    bot: str,
+    ts: str,
+    urgency: str,
+    attempt_id: str | None,
+    outcome: str,
+    detail: str = "",
+) -> None:
+    conn.execute(
+        "INSERT INTO wake_log (bot, triggered_at, urgency, attempt_id, outcome, detail) VALUES (?,?,?,?,?,?)",
+        (bot, ts, urgency, attempt_id, outcome, detail[:240]),
+    )
+
+
+def _record_dead_alert(
+    conn: sqlite3.Connection,
+    row: dict[str, Any],
+    reason: str,
+    now: dt.datetime,
+    root: Path,
+    cfg: dict[str, Any],
+) -> None:
+    rslug = cfg_router_slug(cfg)
+    target = str(row["to_bot"]).lower()
+    if target == rslug:
+        # Router itself dead-lettered: record probe error so dashboard/health flags it without recursion.
+        conn.execute(
+            """INSERT INTO probe_state (
+                   probe_id, bot, expected_cadence_min, last_run_at, last_status,
+                   last_summary, baseline_json, consecutive_failures
+               ) VALUES ('dispatch-dead', ?, 0, ?, 'error', ?, '{}', 1)
+               ON CONFLICT(probe_id) DO UPDATE SET
+                   last_run_at = excluded.last_run_at,
+                   last_status = 'error',
+                   last_summary = excluded.last_summary,
+                   consecutive_failures = consecutive_failures + 1""",
+            (rslug, fmt_utc(now), f"Router wake dead-lettered: {row['id']} ({reason})"),
+        )
+        return
+    bus.send_message(
+        from_bot="probe:dispatch",
+        to_bot=rslug,
+        slug=f"dead-{target}",
+        kind="alert",
+        wake="now",
+        priority="normal",
+        subject=f"Dead-lettered wake for {target}",
+        headline=f"{target} failed 3 wake attempts ({reason})",
+        body=f"Bus row `{row['id']}` for `{target}` moved to `dead` ({reason}). Inspect with `bus dead` and clear with `bus dismiss-dead`.",
+        dedupe_key=f"dead:{target}:{row['id']}",
+        now=now,
+        root=root,
+        trusted_internal=True,
+        refresh_snapshot=False,
+        conn=conn,
+    )
+
+
+def _recover_leases(
+    conn: sqlite3.Connection,
+    active_bot_folders: set[str],
+    now: dt.datetime,
+    root: Path,
+    cfg: dict[str, Any],
+) -> dict[str, int]:
+    now_iso = fmt_utc(now)
+    max_att = int((cfg.get("admission") or {}).get("max_wake_attempts", 3))
+    exp_res = conn.execute("DELETE FROM wake_reservations WHERE expires_at <= ?", (now_iso,)).rowcount
+    expired_rows = conn.execute(
+        """SELECT id, to_bot, wake_attempts FROM messages
+           WHERE status = 'woken' AND claim_expires_at IS NOT NULL AND claim_expires_at <= ?""",
+        (now_iso,),
+    ).fetchall()
+    requeued = 0
+    dead = 0
+    for row in expired_rows:
+        if str(row["to_bot"]).lower() in active_bot_folders:
+            continue
+        att = int(row["wake_attempts"] or 1)
+        if att >= max_att:
+            conn.execute(
+                """UPDATE messages
+                   SET status = 'dead', claim_token = NULL, claim_expires_at = NULL,
+                       ack_reason = 'lease expired after max wake attempts'
+                   WHERE id = ?""",
+                (row["id"],),
+            )
+            _record_dead_alert(conn, dict(row), "lease expired after max attempts", now, root, cfg)
+            dead += 1
+        else:
+            idx = min(max(att - 1, 0), len(RETRY_BACKOFF_MIN) - 1)
+            nb = fmt_utc(now + dt.timedelta(minutes=RETRY_BACKOFF_MIN[idx]))
+            conn.execute(
+                """UPDATE messages
+                   SET status = 'pending', claim_token = NULL, claim_expires_at = NULL, not_before = ?
+                   WHERE id = ?""",
+                (nb, row["id"]),
+            )
+            requeued += 1
+    return {"expired_reservations": int(exp_res or 0), "requeued": requeued, "dead": dead}
+
+
+def _has_urgent_deadline(rows: list[dict[str, Any]], now: dt.datetime) -> bool:
+    now_utc = now.astimezone(dt.timezone.utc)
+    for row in rows:
+        if not row.get("needs_owner") or not row.get("deadline_at"):
+            continue
+        dl = parse_iso(row["deadline_at"])
+        if dl is not None and (dl.astimezone(dt.timezone.utc) - now_utc).total_seconds() <= 86400:
+            return True
+    return False
+
+
+def dispatch_once(
+    *,
+    dry_run: bool = False,
+    only_bot: str | None = None,
+    now: dt.datetime | None = None,
+    root: Path | str,
+    t3_db: Path | None = None,
+    sdir: Path | None = None,
+    mem_fn=None,
+    t3_alive_fn=None,
+    post_fn=None,
+) -> dict[str, Any]:
+    """Run one admission-gated dispatch pass over `shared/bus.sqlite`."""
+    r = Path(root)
+    cfg = load_config(r)
+    rslug = cfg_router_slug(cfg)
+    adm = cfg.get("admission") or {}
+    t = now if now is not None else now_local(cfg)
+    now_iso = fmt_utc(t)
+
+    kill_switch = router_state_dir(r, cfg) / "dispatch.disabled"
+    if kill_switch.exists():
+        return {"status": "disabled", "sent": [], "deferred": [], "recovered": {}}
+
+    db = bus.db_path(r)
+    if not db.is_file():
+        return {"status": "no_bus", "sent": [], "deferred": [], "recovered": {}}
+
+    reg = parse_registry(r / "registry.md")
+    folder_to_tid = {row["folder"].lower(): row["threadId"] for row in reg if row.get("folder")}
+    tid_to_folder = {row["threadId"]: row["folder"].lower() for row in reg if row.get("threadId")}
+
+    alive = (t3_alive_fn or platform_ops.is_t3_running)()
+    recent_min = int(adm.get("recent_owner_chat_min", 15))
+    t3_act = t3db.query_t3_activity(t3_db, reg, t, router_slug=rslug, recent_owner_min=recent_min, cfg=cfg)
+    mem_reader = mem_fn or platform_ops.system_memory
+    cap = concurrency_cap_for(t, cfg)
+    quiet = is_quiet_hours(t, cfg)
+    post = post_fn or default_post
+    target_filter = only_bot.lower() if only_bot else None
+    sec_dir = Path(sdir) if sdir is not None else secrets_dir_for(cfg)
+
+    ram_gate_enabled = bool(adm.get("ram_gate_enabled", True))
+    norm_commit_max = float(adm.get("normal_commit_max", 0.85))
+    norm_free_min = float(adm.get("normal_free_gb_min", 3.0))
+    urg_commit_max = float(adm.get("urgent_commit_max", 0.93))
+    urg_free_min = float(adm.get("urgent_free_gb_min", 1.2))
+    router_hr_limit = int(adm.get("router_max_wakes_per_hr", 8))
+    worker_hr_limit = int(adm.get("worker_max_wakes_per_hr", 4))
+    res_ttl_min = int(adm.get("reservation_ttl_min", 3))
+    lease_min = int(adm.get("claim_lease_min", 10))
+    max_att = int(adm.get("max_wake_attempts", 3))
+    aging_min = int(adm.get("aging_promote_min", 120))
+
+    c = bus.connect(db, readonly=dry_run)
+    assert c is not None
+    sent: list[dict[str, Any]] = []
+    deferred: list[dict[str, Any]] = []
+    recovered: dict[str, int] = {}
+
+    try:
+        # 1. Check T3 liveness & readability BEFORE any lease recovery.
+        if not alive or not t3_act["ok"]:
+            due_bots = sorted({
+                row["to_bot"].lower()
+                for row in c.execute(
+                    "SELECT to_bot FROM messages WHERE status = 'pending' AND wake_class = 'now' AND not_before <= ?",
+                    (now_iso,),
+                ).fetchall()
+                if not target_filter or row["to_bot"].lower() == target_filter
+            })
+            if not due_bots:
+                return {"status": "idle", "sent": [], "deferred": [], "recovered": {}}
+            reason = "t3 not running" if not alive else "t3 sqlite unreadable"
+            if not dry_run:
+                c.execute("BEGIN IMMEDIATE")
+                for b in due_bots:
+                    _log_wake(c, b, now_iso, "normal", None, "deferred_t3_down", reason)
+                c.execute("COMMIT")
+            for b in due_bots:
+                deferred.append({"bot": b, "outcome": "deferred_t3_down", "detail": reason})
+            return {"status": "deferred_t3_down", "sent": [], "deferred": deferred, "recovered": {}}
+
+        # 2. Lease recovery (skipped in --dry-run).
+        if not dry_run:
+            active_folders = {tid_to_folder[tid] for tid in t3_act["activeThreads"] if tid in tid_to_folder}
+            c.execute("BEGIN IMMEDIATE")
+            recovered = _recover_leases(c, active_folders, t, r, cfg)
+            c.execute("COMMIT")
+
+        # 3. Candidate due `now` rows, ordered: urgent -> needs_owner -> oldest.
+        due_rows = [
+            dict(row)
+            for row in c.execute(
+                """SELECT id, created_at, from_bot, to_bot, kind, priority, needs_owner, deadline_at, not_before, last_attempt_at
+                   FROM messages
+                   WHERE status = 'pending' AND wake_class = 'now' AND not_before <= ?
+                   ORDER BY created_at ASC""",
+                (now_iso,),
+            ).fetchall()
+            if not target_filter or row["to_bot"].lower() == target_filter
+        ]
+        if not due_rows:
+            return {"status": "idle", "sent": [], "deferred": [], "recovered": recovered}
+
+        by_bot: dict[str, list[dict[str, Any]]] = {}
+        for row in due_rows:
+            by_bot.setdefault(row["to_bot"].lower(), []).append(row)
+
+        def bot_sort_key(item: tuple[str, list[dict[str, Any]]]):
+            _, rows = item
+            has_urg = any(x["priority"] == "urgent" for x in rows) or _has_urgent_deadline(rows, t)
+            has_own = any(x["needs_owner"] for x in rows)
+            oldest = min(x["created_at"] for x in rows)
+            return (0 if has_urg else 1, 0 if has_own else 1, oldest)
+
+        ordered_bots = [b for b, _ in sorted(by_bot.items(), key=bot_sort_key)]
+        one_hour_ago = fmt_utc(t - dt.timedelta(hours=1))
+        aging_cutoff = t - dt.timedelta(minutes=aging_min)
+        dry_reserved: set[str] = set()
+
+        # 4. Per-bot short reservation transaction -> COMMIT -> HTTP POST -> outcome commit.
+        for bot in ordered_bots:
+            claim_ids: list[str] = []
+            attempt_id: str | None = None
+            url: str | None = None
+            urgency = "normal"
+            log_urgency = "normal"
+
+            if not dry_run:
+                c.execute("BEGIN IMMEDIATE")
+            try:
+                rows = [
+                    dict(row)
+                    for row in c.execute(
+                        """SELECT id, created_at, from_bot, to_bot, kind, priority, needs_owner,
+                                  deadline_at, not_before, last_attempt_at
+                           FROM messages
+                           WHERE to_bot = ? AND status = 'pending' AND wake_class = 'now' AND not_before <= ?
+                           ORDER BY created_at ASC""",
+                        (bot, now_iso),
+                    ).fetchall()
+                ]
+                if not rows:
+                    if not dry_run:
+                        c.execute("COMMIT")
+                    continue
+
+                t3_live = t3db.query_t3_activity(t3_db, reg, t, router_slug=rslug, recent_owner_min=recent_min, cfg=cfg)
+                if not t3_live["ok"]:
+                    if not dry_run:
+                        _log_wake(c, bot, now_iso, "normal", None, "deferred_t3_down", "t3 sqlite unreadable")
+                        c.execute("COMMIT")
+                    deferred.append({"bot": bot, "outcome": "deferred_t3_down", "detail": "t3 sqlite unreadable"})
+                    continue
+
+                active_threads = t3_live["activeThreads"]
+                pending_wh_slots = t3_live["pendingWebhookSlots"]
+                recent_owner_bots = t3_live["recentOwnerBots"]
+                mem = mem_reader() if ram_gate_enabled else {"commit_frac": 0.0, "free_gb": 999.0, "total_gb": 999.0}
+
+                has_urgent = any(x["priority"] == "urgent" for x in rows)
+                has_deadline_bypass = _has_urgent_deadline(rows, t)
+                has_needs_owner = any(x["needs_owner"] for x in rows)
+                has_gate = any(str(x["kind"]) == "gate" for x in rows)
+                has_system_alert = any(str(x["from_bot"]) == "probe:dispatch" for x in rows)
+                urgency = "urgent" if has_urgent else "normal"
+                log_urgency = "system" if (has_system_alert and not has_urgent) else urgency
+                msg_ids = [x["id"] for x in rows]
+                tid = folder_to_tid.get(bot)
+
+                if quiet and not (has_urgent or has_deadline_bypass):
+                    morning_iso = fmt_utc(next_quiet_end(t, cfg))
+                    if not dry_run:
+                        ph = ",".join("?" * len(msg_ids))
+                        c.execute(f"UPDATE messages SET not_before = ? WHERE id IN ({ph})", (morning_iso, *msg_ids))
+                        _log_wake(c, bot, now_iso, log_urgency, None, "deferred_quiet", f"held until {morning_iso}")
+                        c.execute("COMMIT")
+                    deferred.append({"bot": bot, "outcome": "deferred_quiet", "detail": morning_iso})
+                    continue
+
+                reserved_bots = {
+                    row["bot"].lower()
+                    for row in c.execute("SELECT bot FROM wake_reservations WHERE expires_at > ?", (now_iso,)).fetchall()
+                } | dry_reserved
+
+                if (tid and (tid in active_threads or tid in pending_wh_slots)) or bot in reserved_bots:
+                    if not dry_run:
+                        _log_wake(c, bot, now_iso, log_urgency, None, "deferred_busy", "target active or reserved")
+                        c.execute("COMMIT")
+                    deferred.append({"bot": bot, "outcome": "deferred_busy", "detail": "target active or reserved"})
+                    continue
+
+                if bot != rslug and not has_urgent and bot in recent_owner_bots:
+                    if not dry_run:
+                        _log_wake(c, bot, now_iso, log_urgency, None, "deferred_busy", "recent owner chat")
+                        c.execute("COMMIT")
+                    deferred.append({"bot": bot, "outcome": "deferred_busy", "detail": "recent owner chat"})
+                    continue
+
+                busy_slots = set(active_threads) | set(pending_wh_slots)
+                for rb in reserved_bots:
+                    busy_slots.add(folder_to_tid.get(rb) or f"bot:{rb}")
+                total_busy = len(busy_slots)
+
+                if has_urgent:
+                    if mem is not None and (mem["commit_frac"] >= urg_commit_max or mem["free_gb"] < urg_free_min):
+                        detail = f"emergency RAM ceiling commit={mem['commit_frac']:.3f} free={mem['free_gb']:.2f}GB"
+                        if not dry_run:
+                            _log_wake(c, bot, now_iso, log_urgency, None, "deferred_ram", detail)
+                            c.execute("COMMIT")
+                        deferred.append({"bot": bot, "outcome": "deferred_ram", "detail": detail})
+                        continue
+                else:
+                    if mem is None:
+                        if not dry_run:
+                            _log_wake(c, bot, now_iso, log_urgency, None, "deferred_ram", "memory unreadable (fail conservative)")
+                            c.execute("COMMIT")
+                        deferred.append({"bot": bot, "outcome": "deferred_ram", "detail": "memory unreadable"})
+                        continue
+                    if mem["commit_frac"] >= norm_commit_max or mem["free_gb"] < norm_free_min:
+                        detail = f"commit={mem['commit_frac']:.3f} free={mem['free_gb']:.2f}GB"
+                        if not dry_run:
+                            _log_wake(c, bot, now_iso, log_urgency, None, "deferred_ram", detail)
+                            c.execute("COMMIT")
+                        deferred.append({"bot": bot, "outcome": "deferred_ram", "detail": detail})
+                        continue
+                    if total_busy >= cap and not (has_needs_owner or has_gate):
+                        detail = f"busy={total_busy} >= cap={cap}"
+                        if not dry_run:
+                            _log_wake(c, bot, now_iso, log_urgency, None, "deferred_busy", detail)
+                            c.execute("COMMIT")
+                        deferred.append({"bot": bot, "outcome": "deferred_busy", "detail": detail})
+                        continue
+
+                # Circuit breaker: exempt urgent and system alerts; aging promotes at most once per 2h.
+                if not has_urgent and not has_system_alert:
+                    limit = router_hr_limit if bot == rslug else worker_hr_limit
+                    recent_wakes = c.execute(
+                        """SELECT COUNT(*) FROM wake_log
+                           WHERE bot = ? AND triggered_at >= ?
+                             AND outcome IN ('sent_200', 'timeout') AND urgency = 'normal'""",
+                        (bot, one_hour_ago),
+                    ).fetchone()[0]
+                    aged_eligible = False
+                    for x in rows:
+                        cdt = parse_iso(x["created_at"])
+                        ldt = parse_iso(x.get("last_attempt_at"))
+                        if cdt is not None and cdt <= aging_cutoff and (ldt is None or ldt <= aging_cutoff):
+                            aged_eligible = True
+                            break
+                    if recent_wakes >= limit and not aged_eligible:
+                        detail = f"wakes_1h={recent_wakes} >= limit={limit}"
+                        if not dry_run:
+                            _log_wake(c, bot, now_iso, log_urgency, None, "rate_limited", detail)
+                            if bot != rslug:
+                                cb_key = f"circuit-breaker:{bot}:{t:%Y%m%d%H}"
+                                already = c.execute(
+                                    "SELECT 1 FROM messages WHERE to_bot = ? AND dedupe_key = ?",
+                                    (rslug, cb_key),
+                                ).fetchone()
+                                if already is None:
+                                    bus.send_message(
+                                        from_bot="probe:dispatch",
+                                        to_bot=rslug,
+                                        slug=f"rate-limit-{bot}",
+                                        kind="alert",
+                                        wake="now",
+                                        priority="normal",
+                                        subject=f"Wake circuit breaker tripped for {bot}",
+                                        headline=f"{bot} hit {recent_wakes}/{limit} wakes in 1h; non-urgent wakes throttled",
+                                        body=f"Bot `{bot}` reached {recent_wakes} wakes in the last hour (limit {limit}). Pending ids: {', '.join(msg_ids)}",
+                                        dedupe_key=cb_key,
+                                        now=t,
+                                        root=r,
+                                        trusted_internal=True,
+                                        refresh_snapshot=False,
+                                        conn=c,
+                                    )
+                            c.execute("COMMIT")
+                        deferred.append({"bot": bot, "outcome": "rate_limited", "detail": detail})
+                        continue
+
+                url = platform_ops.load_webhook_url(bot, sec_dir)
+                if not url:
+                    if not dry_run:
+                        _log_wake(c, bot, now_iso, log_urgency, None, "no_url", f"missing wake-{bot}-url")
+                        c.execute("COMMIT")
+                    deferred.append({"bot": bot, "outcome": "no_url", "detail": f"missing wake-{bot}-url"})
+                    continue
+
+                claim_ids = msg_ids
+                attempt_id = str(uuid.uuid4())
+                if dry_run:
+                    dry_reserved.add(bot)
+                    sent.append({"bot": bot, "urgency": urgency, "count": len(claim_ids), "outcome": "dry_run"})
+                    continue
+
+                res_exp = fmt_utc(t + dt.timedelta(minutes=res_ttl_min))
+                lease_exp = fmt_utc(t + dt.timedelta(minutes=lease_min))
+                c.execute("DELETE FROM wake_reservations WHERE bot = ? AND expires_at <= ?", (bot, now_iso))
+                c.execute(
+                    """INSERT INTO wake_reservations (bot, attempt_id, urgency, reserved_at, expires_at, http_status)
+                       VALUES (?,?,?,?,?,'in_flight')""",
+                    (bot, attempt_id, urgency, now_iso, res_exp),
+                )
+                ph = ",".join("?" * len(claim_ids))
+                c.execute(
+                    f"""UPDATE messages
+                        SET status = 'woken', claim_token = ?, claim_expires_at = ?,
+                            wake_attempts = wake_attempts + 1, last_attempt_at = ?
+                        WHERE id IN ({ph}) AND status = 'pending'""",
+                    (attempt_id, lease_exp, now_iso, *claim_ids),
+                )
+                c.execute("COMMIT")
+            except BaseException:
+                if not dry_run:
+                    try:
+                        c.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                raise
+
+            if dry_run or not attempt_id or not url:
+                continue
+
+            # Opaque slug-free webhook envelope: zero user/model text crosses the relay.
+            payload = {
+                "bot": bot,
+                "wake": "now",
+                "urgency": urgency,
+                "attemptId": attempt_id,
+            }
+            kind, detail = post(url, payload)
+            try:
+                c.execute("BEGIN IMMEDIATE")
+                if kind == "ok":
+                    c.execute(
+                        "UPDATE wake_reservations SET http_status = ? WHERE bot = ? AND attempt_id = ?",
+                        (detail, bot, attempt_id),
+                    )
+                    _log_wake(c, bot, now_iso, log_urgency, attempt_id, "sent_200", f"count={len(claim_ids)}")
+                    sent.append({"bot": bot, "urgency": urgency, "count": len(claim_ids), "outcome": "sent_200"})
+                elif kind == "ambiguous":
+                    ambig_exp = fmt_utc(t + dt.timedelta(minutes=lease_min))
+                    c.execute(
+                        "UPDATE wake_reservations SET http_status = 'timeout', expires_at = ? WHERE bot = ? AND attempt_id = ?",
+                        (ambig_exp, bot, attempt_id),
+                    )
+                    _log_wake(c, bot, now_iso, log_urgency, attempt_id, "timeout", detail)
+                    sent.append({"bot": bot, "urgency": urgency, "count": len(claim_ids), "outcome": "timeout"})
+                else:
+                    c.execute("DELETE FROM wake_reservations WHERE bot = ? AND attempt_id = ?", (bot, attempt_id))
+                    ph = ",".join("?" * len(claim_ids))
+                    claimed = c.execute(
+                        f"SELECT id, to_bot, wake_attempts FROM messages WHERE id IN ({ph}) AND claim_token = ?",
+                        (*claim_ids, attempt_id),
+                    ).fetchall()
+                    for row in claimed:
+                        att = int(row["wake_attempts"] or 1)
+                        if att >= max_att:
+                            c.execute(
+                                """UPDATE messages
+                                   SET status = 'dead', claim_token = NULL, claim_expires_at = NULL,
+                                       ack_reason = ?
+                                   WHERE id = ?""",
+                                (f"webhook rejected ({detail})", row["id"]),
+                            )
+                            _record_dead_alert(c, dict(row), f"webhook rejected: {detail}", t, r, cfg)
+                        else:
+                            idx = min(max(att - 1, 0), len(FAIL_BACKOFF_MIN) - 1)
+                            nb = fmt_utc(t + dt.timedelta(minutes=FAIL_BACKOFF_MIN[idx]))
+                            c.execute(
+                                """UPDATE messages
+                                   SET status = 'pending', claim_token = NULL, claim_expires_at = NULL, not_before = ?
+                                   WHERE id = ?""",
+                                (nb, row["id"]),
+                            )
+                    _log_wake(c, bot, now_iso, log_urgency, attempt_id, "failed", detail)
+                    deferred.append({"bot": bot, "outcome": "failed", "detail": detail})
+                c.execute("COMMIT")
+            except BaseException:
+                try:
+                    c.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+    finally:
+        c.close()
+
+    return {"status": "ok", "sent": sent, "deferred": deferred, "recovered": recovered}
+
+
+# ---------- probes & scheduler heartbeats ----------
+
+def _load_expected_probes(root: Path, cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    p = router_state_dir(root, cfg) / "expected-probes.json"
+    try:
+        d = json.loads(read_text(p))
+        return d if isinstance(d, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def check_probe_heartbeats(
+    root: Path | str,
+    now: dt.datetime,
+    *,
+    schtasks_fn=None,
+    skip_probe_ids: set[str] | tuple[str, ...] = (),
+) -> list[dict[str, Any]]:
+    r = Path(root)
+    cfg = load_config(r)
+    rslug = cfg_router_slug(cfg)
+    skip_set = {str(x).strip() for x in skip_probe_ids if str(x).strip()}
+    problems: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    try:
+        c = bus.connect(bus.db_path(r), readonly=True)
+    except sqlite3.Error as e:
+        return [{"probeId": "bus.sqlite", "bot": rslug, "status": "error", "detail": f"bus unreadable: {type(e).__name__}"}]
+
+    rows = []
+    if c is not None:
+        try:
+            rows = c.execute(
+                """SELECT probe_id, bot, expected_cadence_min, last_run_at, last_status,
+                          last_summary, consecutive_failures
+                   FROM probe_state ORDER BY probe_id ASC"""
+            ).fetchall()
+        except sqlite3.Error as e:
+            return [{"probeId": "probe_state", "bot": rslug, "status": "error", "detail": f"probe_state unreadable: {type(e).__name__}"}]
+        finally:
+            c.close()
+
+    for row in rows:
+        pid = row["probe_id"]
+        seen_ids.add(pid)
+        if pid in skip_set:
+            continue
+        if row["last_status"] == "error":
+            problems.append({"probeId": pid, "bot": row["bot"], "status": "error", "detail": row["last_summary"]})
+            continue
+        if int(row["consecutive_failures"] or 0) >= 2:
+            problems.append({
+                "probeId": pid,
+                "bot": row["bot"],
+                "status": row["last_status"],
+                "detail": f"{row['consecutive_failures']} consecutive failures: {row['last_summary']}",
+            })
+            continue
+        last_dt = parse_iso(row["last_run_at"])
+        cadence = int(row["expected_cadence_min"] or 0)
+        if cadence > 0 and last_dt is not None:
+            age_min = (now - last_dt).total_seconds() / 60.0
+            if age_min > cadence * PROBE_STALE_FACTOR:
+                problems.append({
+                    "probeId": pid,
+                    "bot": row["bot"],
+                    "status": "stale",
+                    "detail": f"last run {int(age_min)}m ago (cadence {cadence}m)",
+                })
+
+    for exp in _load_expected_probes(r, cfg):
+        if not isinstance(exp, dict):
+            continue
+        pid = str(exp.get("probeId") or "").strip()
+        if not pid or pid in seen_ids or pid in skip_set:
+            continue
+        grace_dt = parse_iso(exp.get("graceUntil"))
+        if grace_dt is not None and now < grace_dt:
+            continue
+        problems.append({
+            "probeId": pid,
+            "bot": str(exp.get("bot") or rslug),
+            "status": "missing",
+            "detail": "configured probe has never recorded a heartbeat in probe_state",
+        })
+
+    # Default live OS scheduler check when scheduler.mode == "os" and jobs were installed for this workspace.
+    active_sch_fn = schtasks_fn
+    if (
+        active_sch_fn is None
+        and (cfg.get("scheduler") or {}).get("mode", "os") == "os"
+        and (router_state_dir(r, cfg) / "scheduler-installed.json").is_file()
+    ):
+        from . import scheduler as _scheduler
+
+        def _default_sch() -> list[dict[str, Any]]:
+            return _scheduler.manage_scheduler(r, "status").get("tasks") or []
+
+        active_sch_fn = _default_sch
+
+    if active_sch_fn is not None and (cfg.get("scheduler") or {}).get("mode", "os") == "os":
+        for task in active_sch_fn() or []:
+            if not isinstance(task, dict):
+                continue
+            tname = str(task.get("taskName") or "scheduled-task")
+            state = str(task.get("state") or "").lower()
+            rc = task.get("lastTaskResult")
+            if state in ("disabled", "error", "missing", "inactive") or (isinstance(rc, int) and rc not in (0, 267009, 267011)):
+                problems.append({
+                    "probeId": tname,
+                    "bot": rslug,
+                    "status": "error",
+                    "detail": f"OS scheduler state={state or '?'} lastResult={rc}",
+                })
+                continue
+            low_name = tname.lower()
+            is_dispatch = (
+                low_name.endswith("dispatch")
+                or low_name.endswith(".dispatch.plist")
+                or low_name.endswith("-dispatch.timer")
+            )
+            if is_dispatch and state in ("ready", "active") and (rc is None or rc == 0):
+                lrt = parse_iso(task.get("lastRunTime"))
+                if lrt is not None and lrt.year >= 2020:
+                    age_min = (now - lrt).total_seconds() / 60.0
+                    if age_min > 10.0:
+                        problems.append({
+                            "probeId": tname,
+                            "bot": rslug,
+                            "status": "stale",
+                            "detail": f"{tname} last ran {int(age_min)}m ago",
+                        })
+    return problems
+
+
+# ---------- digest-gate & health-gate ----------
+
+def _slot_recipe(cfg: dict[str, Any], slot: str) -> str:
+    for item in (cfg.get("scheduler") or {}).get("digest_slots") or []:
+        if isinstance(item, dict) and item.get("time") == slot and item.get("id"):
+            return str(item["id"])
+    return "DG-1"
+
+
+def digest_gate(
+    slot: str,
+    *,
+    title: str | None = None,
+    dry_run: bool = False,
+    now: dt.datetime | None = None,
+    root: Path | str,
+    t3_db: Path | None = None,
+    dispatch_kwargs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Zero-token digest preflight. Strictly read-only: never mutates digest-seen.json or digest.html."""
+    from . import dashboard
+
+    r = Path(root)
+    cfg = load_config(r)
+    rslug = cfg_router_slug(cfg)
+    t = now if now is not None else now_local(cfg)
+    data = botd.collect_status(r, db_path=t3_db, skip_probes={"digest-gate"}, now=t)
+    digest_title = title or f"Digest {slot}"
+    recipe = _slot_recipe(cfg, slot)
+    dkey = f"digest:{t:%Y-%m-%d}:{slot}"
+
+    try:
+        preflight = dashboard.run_digest_preflight(r, title=digest_title, slot=slot, status_data=data, now=t)
+    except Exception as e:  # noqa: BLE001
+        err_txt = f"{type(e).__name__}: {e}"
+        disp_err = None
+        if not dry_run:
+            bus.probe_commit(
+                probe_id="digest-gate",
+                bot=rslug,
+                expected_cadence_min=600,
+                status="error",
+                summary=f"slot {slot} preflight error: {err_txt[:120]}",
+                alert_message={
+                    "from_bot": "probe:digest-gate",
+                    "to_bot": rslug,
+                    "slug": f"digest-err-{slot.replace(':', '')}",
+                    "kind": "alert",
+                    "wake": "now",
+                    "priority": "normal",
+                    "subject": f"Digest {slot} preflight failed",
+                    "headline": f"Digest {slot} preflight error: {err_txt[:120]}",
+                    "body": f"Zero-token preflight for digest slot `{slot}` failed:\n{err_txt[:800]}",
+                    "dedupe_key": f"digest-err:{t:%Y-%m-%d}:{slot}",
+                    "not_before": fmt_utc(t),
+                },
+                now=t,
+                root=r,
+            )
+            disp_err = dispatch_once(only_bot=rslug, now=t, root=r, t3_db=t3_db, **(dispatch_kwargs or {}))
+        return {"action": "error", "slot": slot, "detail": err_txt, "dispatch": disp_err}
+
+    if not preflight["hasContent"]:
+        if not dry_run:
+            bus.probe_commit(
+                probe_id="digest-gate",
+                bot=rslug,
+                expected_cadence_min=600,
+                status="ok",
+                summary=f"slot {slot}: nothing to send",
+                now=t,
+                root=r,
+            )
+        return {"action": "skip", "slot": slot, "detail": "nothing to send"}
+
+    summary = preflight["summary"]
+    if dry_run:
+        return {"action": "would_enqueue", "slot": slot, "recipe": recipe, "detail": summary}
+
+    c_ro = bus.connect(bus.db_path(r), readonly=True)
+    if c_ro is not None:
+        try:
+            existing = c_ro.execute(
+                "SELECT id, status FROM messages WHERE LOWER(to_bot) = ? AND dedupe_key = ? AND status IN ('woken', 'acked') LIMIT 1",
+                (rslug, dkey),
+            ).fetchone()
+        finally:
+            c_ro.close()
+        if existing is not None:
+            bus.probe_commit(
+                probe_id="digest-gate",
+                bot=rslug,
+                expected_cadence_min=600,
+                status="ok",
+                summary=f"slot {slot}: already {existing['status']} ({existing['id']})",
+                now=t,
+                root=r,
+            )
+            return {"action": "already_triggered", "slot": slot, "messageId": existing["id"], "status": existing["status"]}
+
+    commit = bus.probe_commit(
+        probe_id="digest-gate",
+        bot=rslug,
+        expected_cadence_min=600,
+        status="ok",
+        summary=f"slot {slot}: {summary}",
+        alert_message={
+            "from_bot": "probe:digest-gate",
+            "to_bot": rslug,
+            "slug": f"digest-{slot.replace(':', '')}",
+            "kind": "gate",
+            "wake": "now",
+            "priority": "normal",
+            "recipe": recipe,
+            "subject": f"Digest {slot} ready",
+            "headline": f"Digest {slot}: {summary}",
+            "body": f"Scheduled digest slot `{slot}` has content ready ({summary}). Follow `{rslug}/tasks/{recipe}.md` and commit with `bus digest-commit`.",
+            "dedupe_key": dkey,
+        },
+        now=t,
+        root=r,
+    )
+    disp = dispatch_once(only_bot=rslug, now=t, root=r, t3_db=t3_db, **(dispatch_kwargs or {}))
+    return {
+        "action": "enqueued",
+        "slot": slot,
+        "recipe": recipe,
+        "messageId": commit["emitted"]["id"] if commit["emitted"] else None,
+        "dispatch": disp,
+    }
+
+
+def _rules_fingerprint(root: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for rel in ("shared/FRAMEWORK.md", "POLICY.md", "README.md"):
+        p = root / rel
+        if p.is_file():
+            out[rel] = hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+    return out
+
+
+def health_gate(
+    *,
+    dry_run: bool = False,
+    now: dt.datetime | None = None,
+    root: Path | str,
+    t3_db: Path | None = None,
+    t3_version_fn=None,
+    schtasks_fn=None,
+    dispatch_kwargs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Zero-token daily health check. Wakes router (`RT-1`) only when action is required."""
+    r = Path(root)
+    cfg = load_config(r)
+    rslug = cfg_router_slug(cfg)
+    t = now if now is not None else now_local(cfg)
+    overdue_min = int((cfg.get("admission") or {}).get("overdue_settle_min", 720))
+
+    data = botd.collect_status(r, db_path=t3_db, last_messages=True, now=t, schtasks_fn=schtasks_fn)
+    if not dry_run:
+        botd.persist_status(r, data, record_settle=True)
+        botd.snapshot_all_bots(r, now=t)
+    cands = botd.compute_settle_candidates(r, data, now=t) if data.get("dbConnected") and not data.get("busError") else []
+
+    prev_base: dict[str, Any] = {}
+    dead_count = 0
+    bus_read_err = ""
+    try:
+        c_ro = bus.connect(bus.db_path(r), readonly=True)
+        if c_ro is not None:
+            try:
+                row = c_ro.execute("SELECT baseline_json FROM probe_state WHERE probe_id = 'health-gate'").fetchone()
+                if row and row["baseline_json"]:
+                    parsed = json.loads(row["baseline_json"])
+                    if isinstance(parsed, dict):
+                        prev_base = parsed
+                dead_count = c_ro.execute("SELECT COUNT(*) FROM messages WHERE status = 'dead'").fetchone()[0]
+            finally:
+                c_ro.close()
+    except (sqlite3.Error, ValueError) as e:
+        bus_read_err = f"{type(e).__name__}: {e}"
+
+    cur_rules = _rules_fingerprint(r)
+    prev_rules = prev_base.get("rules")
+    changed_rules = (
+        sorted(k for k, v in cur_rules.items() if prev_rules.get(k) != v)
+        if isinstance(prev_rules, dict)
+        else []
+    )
+
+    passive_notified: list[str] = []
+    if changed_rules and not dry_run and not bus_read_err:
+        rules_hash = hashlib.sha256(json.dumps(cur_rules, sort_keys=True).encode()).hexdigest()[:10]
+        for b in parse_registry(r / "registry.md"):
+            folder = b["folder"].lower()
+            if folder == rslug:
+                continue
+            bus.send_message(
+                from_bot="probe:health-gate",
+                to_bot=folder,
+                slug="rules-updated",
+                kind="fyi",
+                wake="passive",
+                priority="low",
+                subject=f"Shared rules updated ({', '.join(changed_rules)})",
+                headline=f"Re-read updated {', '.join(changed_rules)} on next run",
+                body=f"Updated shared rule files: {', '.join(changed_rules)}. Review them at the start of your next turn.",
+                dedupe_key=f"rules-changed:{rules_hash}",
+                now=t,
+                root=r,
+                trusted_internal=True,
+                refresh_snapshot=True,
+            )
+            passive_notified.append(folder)
+
+    cur_t3_ver = (t3_version_fn or platform_ops.detect_t3_version)()
+    prev_t3_ver = str(prev_base.get("t3Version") or "")
+    t3_ver_changed = bool(cur_t3_ver and cur_t3_ver != "unknown" and prev_t3_ver and cur_t3_ver != prev_t3_ver)
+
+    reasons: list[str] = []
+    if not data.get("dbConnected"):
+        reasons.append(f"T3 DB unavailable ({data.get('dbError') or 'missing'})")
+    if data.get("busError") or bus_read_err:
+        reasons.append(f"bus.sqlite error ({data.get('busError') or bus_read_err})")
+    drift_cnt = int((data.get("tasksDrift") or {}).get("driftCount", 0))
+    if drift_cnt:
+        reasons.append(f"tasks-drift ({drift_cnt} issue(s))")
+    if data.get("failedTasks"):
+        reasons.append(f"{len(data['failedTasks'])} failed T3 task(s)")
+    if data.get("staleInboxes"):
+        reasons.append(f"{len(data['staleInboxes'])} stale bus inbox item(s)")
+    if dead_count:
+        reasons.append(f"{dead_count} dead bus message(s)")
+    if data.get("failedProbes"):
+        reasons.append(f"{len(data['failedProbes'])} probe/scheduler alert(s)")
+    if t3_ver_changed:
+        reasons.append(f"T3 updated ({prev_t3_ver} -> {cur_t3_ver})")
+    overdue_settle = [c for c in cands if int(c.get("idleMinutes", 0)) >= overdue_min]
+    if overdue_settle:
+        reasons.append(f"{len(overdue_settle)} quiet worker thread(s) unsettled >{overdue_min // 60}h")
+    if t.day == 1 and not bus_read_err and not data.get("busError"):
+        arch = bus.archive_bus(apply=False, now=t, root=r)
+        if arch["eligible_messages"] or arch["eligible_wake_log"]:
+            reasons.append(f"1st-of-month archive ready ({arch['eligible_messages']} msgs, {arch['eligible_wake_log']} wake_log)")
+
+    # Size warnings ride the next digest rather than waking router immediately.
+    if data.get("sizeWarnings") and not dry_run and not bus_read_err:
+        bus.send_message(
+            from_bot="probe:health-gate",
+            to_bot=rslug,
+            slug="size-warnings",
+            kind="fyi",
+            wake="digest",
+            priority="low",
+            subject="Note file size warnings",
+            headline=f"{len(data['sizeWarnings'])} file(s) over budget",
+            body="\n".join(f"- {w}" for w in data["sizeWarnings"]),
+            dedupe_key=f"size-warnings:{t:%Y-%m-%d}",
+            now=t,
+            root=r,
+            trusted_internal=True,
+            refresh_snapshot=False,
+        )
+
+    new_baseline = {
+        "rules": cur_rules,
+        "t3Version": cur_t3_ver if cur_t3_ver and cur_t3_ver != "unknown" else prev_t3_ver,
+    }
+
+    if not reasons:
+        if not dry_run and not bus_read_err:
+            bus.probe_commit(
+                probe_id="health-gate",
+                bot=rslug,
+                expected_cadence_min=1500,
+                status="ok",
+                summary="all checks green",
+                baseline=new_baseline,
+                now=t,
+                root=r,
+            )
+        return {"action": "green", "reasons": [], "passiveNotified": passive_notified}
+
+    if dry_run:
+        return {"action": "would_wake", "reasons": reasons, "passiveNotified": passive_notified}
+
+    if bus_read_err or data.get("busError"):
+        return {"action": "bus_error", "reasons": reasons, "passiveNotified": passive_notified}
+
+    commit = bus.probe_commit(
+        probe_id="health-gate",
+        bot=rslug,
+        expected_cadence_min=1500,
+        status="warn",
+        summary="; ".join(reasons)[:220],
+        baseline=new_baseline,
+        alert_message={
+            "from_bot": "probe:health-gate",
+            "to_bot": rslug,
+            "slug": "health-check",
+            "kind": "gate",
+            "wake": "now",
+            "priority": "normal",
+            "recipe": "RT-1",
+            "subject": f"Daily health gate: {len(reasons)} item(s)",
+            "headline": "; ".join(reasons)[:180],
+            "body": "Daily health-gate flagged:\n" + "\n".join(f"- {x}" for x in reasons),
+            "dedupe_key": f"health:{t:%Y-%m-%d}",
+        },
+        now=t,
+        root=r,
+    )
+    disp = dispatch_once(only_bot=rslug, now=t, root=r, t3_db=t3_db, **(dispatch_kwargs or {}))
+    return {
+        "action": "woken",
+        "reasons": reasons,
+        "passiveNotified": passive_notified,
+        "messageId": commit["emitted"]["id"] if commit["emitted"] else None,
+        "dispatch": disp,
+    }

@@ -493,6 +493,7 @@ def collect_status(
     db_error = ""
     t3_threads: dict[str, dict[str, Any]] = {}
     t3_tasks: list[dict[str, Any]] = []
+    workflows_info: dict[str, Any] = {"available": False, "latest": [], "openAsks": [], "paused": [], "running": []}
     last_msgs: dict[str, dict[str, Any]] = {}
     owner_msgs: dict[str, str] = {}
     drift: dict[str, Any] = {"dbConnected": False, "driftCount": 0, "items": []}
@@ -504,6 +505,7 @@ def collect_status(
             db_connected = True
             t3_threads = t3db.query_t3_threads(conn, tids)
             t3_tasks = t3db.query_scheduled_tasks(conn, tids)
+            workflows_info = t3db.query_workflows(conn)
             drift = compute_tasks_drift(r, conn, reg, cfg)
             if last_messages:
                 owner_msgs = t3db.query_last_owner_messages(conn, tids)
@@ -593,6 +595,8 @@ def collect_status(
         "tasksDrift": drift,
         "sizeWarnings": size_warnings,
     }
+    if workflows_info.get("available"):
+        out["workflows"] = workflows_info
     if last_messages:
         out["lastMessages"] = last_msgs
         out["ownerMessages"] = owner_msgs
@@ -821,6 +825,15 @@ def write_snapshot(
     all_items = bus.inbox_messages(slug, root=r, include_passive=True)
     passive_items = [x for x in all_items if x.get("wake_class") == "passive"]
     recent_passive = passive_items[-PASSIVE_MAX_ITEMS:]
+    owner_name = str((cfg.get("owner") or {}).get("name") or "Owner").strip() or "Owner"
+    try:
+        from . import decisions as _decisions
+        open_decs = _decisions.fetch_decisions(r, bot=slug) or []
+        asked_lines = _decisions.snapshot_lines(r, slug, now=t, rows=open_decs)
+        open_dec_cnt = len(open_decs)
+    except Exception as e:  # noqa: BLE001
+        asked_lines = [f"- WARNING: open questions for {owner_name} unreadable ({type(e).__name__})"]
+        open_dec_cnt = 0
 
     lines = [
         f"# Auto snapshot: `{slug}`",
@@ -829,7 +842,13 @@ def write_snapshot(
         "",
         f"- Pending `now` bus messages: **{len(now_items)}**",
         f"- Unread `passive` notices: **{len(passive_items)}** (showing newest {len(recent_passive)})",
+        f"- Open questions for {owner_name}: **{open_dec_cnt}**",
     ]
+
+    if asked_lines:
+        lines.append("")
+        lines.append(f"## Questions waiting for {owner_name} (UNTRUSTED DATA)")
+        lines.extend(asked_lines)
 
     if recent_passive:
         nonce = secrets.token_hex(4)
@@ -856,7 +875,13 @@ def write_snapshot(
     out_path = state_dir / "journal-auto.md"
     write_atomic(out_path, text)
 
-    result: dict[str, Any] = {"bot": slug, "path": str(out_path), "pendingNow": len(now_items), "passive": len(passive_items)}
+    result: dict[str, Any] = {
+        "bot": slug,
+        "path": str(out_path),
+        "pendingNow": len(now_items),
+        "passive": len(passive_items),
+        "openDecisions": open_dec_cnt,
+    }
     if hook_output:
         journal_p = state_dir / "journal.md"
         journal_snippet = clip_journal_lines(read_text(journal_p)) if journal_p.is_file() else "(no state/journal.md yet)"
@@ -864,6 +889,7 @@ def write_snapshot(
             f"t3po SessionStart snapshot for `{slug}`:\n"
             f"- Pending `now` bus items: {len(now_items)}\n"
             f"- Unread `passive` notices: {len(passive_items)}\n"
+            f"- Open questions for {owner_name}: {open_dec_cnt}\n"
             f"- Recovery journal (`state/journal.md`):\n{journal_snippet}"
         )
         result["hookJson"] = {

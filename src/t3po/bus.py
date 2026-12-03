@@ -152,7 +152,7 @@ MESSAGES_FTS_STMTS: tuple[str, ...] = (
     END""",
 )
 
-BUS_SCHEMA_VERSION = 2
+BUS_SCHEMA_VERSION = 3
 
 
 class BusError(Exception):
@@ -183,7 +183,11 @@ def connect(path: Path | str, *, readonly: bool = False) -> sqlite3.Connection |
                 conn.execute("BEGIN IMMEDIATE")
                 try:
                     if int(conn.execute("PRAGMA user_version").fetchone()[0]) < BUS_SCHEMA_VERSION:
+                        from .decisions import DECISIONS_SCHEMA_STMTS
+
                         for stmt in SCHEMA_STMTS:
+                            conn.execute(stmt)
+                        for stmt in DECISIONS_SCHEMA_STMTS:
                             conn.execute(stmt)
                         opts = {r[0].upper() for r in conn.execute("PRAGMA compile_options").fetchall()}
                         if any(o == "ENABLE_FTS5" or o.startswith("ENABLE_FTS5=") for o in opts):

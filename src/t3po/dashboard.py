@@ -6,16 +6,25 @@ light and dark fallbacks (petrol-steel hue, system fonts, zero external CDNs) wh
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import html
 import json
 import re
+import sqlite3
 import urllib.parse
 from pathlib import Path
 from typing import Any
 
-from . import bus
-from .config import load_config, now_local, router_name as cfg_router_name, router_slug as cfg_router_slug, router_state_dir
-from .core import normalize_hhmm, parse_registry, read_text, sections, write_atomic
+from . import bus, decisions as dec_mod
+from .config import (
+    load_config,
+    now_local,
+    router_name as cfg_router_name,
+    router_slug as cfg_router_slug,
+    router_state_dir,
+    to_local_dt,
+)
+from .core import normalize_hhmm, parse_iso, parse_registry, read_text, sections, write_atomic
 
 DESK_STALE_DAYS = 7
 FULL_POINTS = 2
@@ -28,6 +37,7 @@ SAFE_HREF_RE = re.compile(r"^https?://", re.I)
 URL_RE = re.compile(r"https?://[^\s)`>\]]+")
 LONG_ID_RE = re.compile(r"`[0-9a-fA-F:._-]{12,}`|\b[0-9a-f]{16,}\b")
 ISO_DATE_RE = re.compile(r"\b(20\d\d)-(\d\d)-(\d\d)\b")
+DECISION_REF_RE = re.compile(r"(?<![A-Za-z0-9-])D-(\d{1,9})(?![A-Za-z0-9])", re.I)
 NOISE_RE = re.compile(r"framework re-read|re-read done|refresh check|shared rules updated", re.I)
 MONTHS = {
     m: i
@@ -103,6 +113,8 @@ table.ledger td.num{
   font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap;
 }
 table.ledger td.mut{color:var(--muted-foreground,var(--_mut))}
+table.ledger td.mono{font-family:var(--font-mono,"Cascadia Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace);font-size:12px;white-space:nowrap}
+table.ledger td.act,table.ledger th.act{white-space:nowrap;text-align:right;padding-right:0;padding-left:10px}
 .badge{
   display:inline-block;
   font-family:var(--font-mono,"Cascadia Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace);
@@ -131,6 +143,7 @@ table.ledger td.mut{color:var(--muted-foreground,var(--_mut))}
 .more{font-size:11px;color:var(--muted-foreground,var(--_mut));cursor:help}
 .fail{color:var(--destructive,var(--_bad));font-size:12.5px}
 .quiet{font-size:11.5px;color:var(--muted-foreground,var(--_mut));margin-top:6px}
+.maint{font-size:11px;color:var(--muted-foreground,var(--_mut));border-top:1px solid var(--border,var(--_line));padding-top:6px;margin-top:8px}
 ul.op{list-style:none;margin:2px 0 0;padding-left:0;font-size:12px}
 ul.op li{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 ul.op li::before{content:"• ";color:var(--muted-foreground,var(--_mut))}
@@ -146,6 +159,12 @@ ul.op li.more::before{content:""}
 .t3po-decisions-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin:0 0 8px}
 .t3po-decisions-title{margin:0;font-size:12.5px;font-weight:650;color:var(--foreground,var(--_ink))}
 .t3po-decisions-empty{margin:0;font-size:12.5px;color:var(--muted-foreground,var(--_mut))}
+.ny-sub{font-size:10.5px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted-foreground,var(--_mut));margin:12px 0 4px}
+.ny-sub:first-of-type{margin-top:0}
+.ny-todo{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:baseline;gap:8px;padding:5px 0;border-bottom:1px solid var(--border,var(--_line))}
+.ny-todo:last-child{border-bottom:0}
+.ny-todo-lk{white-space:nowrap;display:flex;gap:8px}
+.ny-meta{font-size:11.5px;color:var(--muted-foreground,var(--_mut));margin-top:2px}
 """
 
 
@@ -169,6 +188,120 @@ def _thread_link(cfg: dict[str, Any], tid: str) -> str | None:
         return None
     app_url = str(((cfg.get("t3") or {}).get("app_url")) or "https://app.t3.codes").rstrip("/")
     return f"{app_url}/threads/{urllib.parse.quote(env_id, safe='')}/{urllib.parse.quote(tid, safe='')}"
+
+
+def _workflows_link(cfg: dict[str, Any], run_id: str | None = None) -> str | None:
+    env_id = str(((cfg.get("t3") or {}).get("env_id")) or "").strip()
+    if not env_id:
+        return None
+    app_url = str(((cfg.get("t3") or {}).get("app_url")) or "https://app.t3.codes").rstrip("/")
+    if run_id:
+        return f"{app_url}/workflows/{urllib.parse.quote(str(run_id), safe='')}"
+    return f"{app_url}/workflows"
+
+
+def _fmt_ts_short(iso_str: str | None, cfg: dict[str, Any], ref: dt.date) -> str:
+    if not iso_str:
+        return "—"
+    parsed = parse_iso(iso_str)
+    if parsed is None:
+        return str(iso_str)[:16]
+    loc = to_local_dt(parsed, cfg)
+    if loc.date() == ref:
+        return f"today {loc:%H:%M}"
+    return f"{loc:%d %b %H:%M}"
+
+
+def _todo_tokens(s: str, owner_name: str = "") -> set[str]:
+    stop = {"the", "and", "for", "with", "from", "that", "this", "your", "into", "before", "check", "action"}
+    if owner_name:
+        stop.add(owner_name.strip().lower())
+    return {w for w in re.findall(r"[a-z0-9]{3,}", _plain(s).lower()) if w not in stop}
+
+
+def _local_date_iso(v: Any, cfg: dict[str, Any]) -> str:
+    """Resolve an ISO timestamp or YYYY-MM-DD deadline to a local YYYY-MM-DD date string."""
+    s = str(v or "").strip()
+    if not s:
+        return ""
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return s
+    parsed = parse_iso(s)
+    if parsed is None:
+        return s[:10]
+    return to_local_dt(parsed, cfg).date().isoformat()
+
+
+def _dedupe_action_todos(entries: list[dict[str, Any]], owner_name: str = "") -> list[dict[str, Any]]:
+    """Deduplicate identical or near-identical owner to-dos (preserving distinct items on the same bot)."""
+    merged: list[dict[str, Any]] = []
+    for item in entries:
+        do_norm = re.sub(r"[^a-z0-9]+", " ", _plain(item["do"]).lower()).strip()
+        toks = _todo_tokens(f"{item['do']} {item.get('detail', '')}", owner_name)
+        item_srcs = set(item.get("sources") or ())
+        if "_matchHrefs" in item:
+            hrefs = {str(h) for h in (item.get("_matchHrefs") or ()) if h}
+        else:
+            hrefs = {lk["href"] for lk in (item.get("links") or []) if lk.get("href")}
+        matched = None
+        for cur in merged:
+            if cur["_norm"] == do_norm:
+                matched = cur
+                break
+            # Only apply URL/token fuzzy collapsing across distinct bots; same-bot distinct items stay separate.
+            if item_srcs and item_srcs.issubset(cur["_srcset"]):
+                continue
+            if hrefs and (hrefs & cur["_hrefs"]):
+                matched = cur
+                break
+            ctoks = cur["_toks"]
+            if toks and ctoks:
+                inter = len(toks & ctoks)
+                union = len(toks | ctoks)
+                if inter >= 3 and (inter / union >= 0.55 or inter / min(len(toks), len(ctoks)) >= 0.75):
+                    matched = cur
+                    break
+        if matched is not None:
+            for src in item.get("sources") or []:
+                if src not in matched["sources"]:
+                    matched["sources"].append(src)
+            matched["_srcset"] |= item_srcs
+            seen_h = {lk["href"] for lk in matched["links"]}
+            for lk in item.get("links") or []:
+                if lk.get("href") and lk["href"] not in seen_h:
+                    matched["links"].append(lk)
+                    seen_h.add(lk["href"])
+            if len(item.get("detail") or "") > len(matched.get("detail") or ""):
+                matched["detail"] = item["detail"]
+            matched["_hrefs"] |= hrefs
+            matched["_toks"] |= toks
+        else:
+            merged.append({
+                "do": item["do"],
+                "detail": item.get("detail") or "",
+                "sources": list(item.get("sources") or []),
+                "links": list(item.get("links") or []),
+                "_norm": do_norm,
+                "_toks": set(toks),
+                "_hrefs": set(hrefs),
+                "_srcset": set(item_srcs),
+            })
+    return [{"do": m["do"], "detail": m["detail"], "sources": m["sources"], "links": m["links"]} for m in merged]
+
+
+def _references_only_closed_decisions(text: str, closed_ids: set[str]) -> bool:
+    if not closed_ids:
+        return False
+    refs = {f"D-{int(n)}" for n in DECISION_REF_RE.findall(text or "")}
+    return bool(refs) and refs.issubset(closed_ids)
+
+
+def _due_soon(text: str, ref: dt.date) -> bool:
+    return any(0 <= (d - ref).days <= DUE_DAYS for d in _extract_dates(text or "", ref))
+
+
+def _seen_key(prefix: str, text: str) -> str:
+    return hashlib.sha1(f"{prefix}|{_plain(text)}".encode("utf-8")).hexdigest()[:16]
 
 
 def _todo_pattern(cfg: dict[str, Any]) -> re.Pattern[str]:
@@ -227,6 +360,41 @@ def _extract_dates(text: str, today: dt.date) -> list[dt.date]:
 _SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
 
 
+def _load_decisions(
+    root: Path,
+    cfg: dict[str, Any],
+    folder_to_name: dict[str, str],
+    now: dt.datetime,
+) -> tuple[list[dict[str, Any]], str]:
+    """Read open decisions from `bus.sqlite`, falling back to `shared/pending-decisions.md`."""
+    try:
+        rows = dec_mod.fetch_decisions(root)
+    except sqlite3.Error as e:
+        return _parse_pending_decisions(root), f"Bus database unreadable: decisions may be out of date ({type(e).__name__})"
+    if rows is None:
+        return _parse_pending_decisions(root), ""
+    out: list[dict[str, Any]] = []
+    for d in rows:
+        raw_dl = d.get("deadline")
+        due_iso = ""
+        if raw_dl:
+            s_dl = str(raw_dl).strip()
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s_dl):
+                due_iso = s_dl
+            else:
+                dl_utc = dec_mod._deadline_utc(s_dl, cfg)
+                due_iso = to_local_dt(dl_utc, cfg).date().isoformat() if dl_utc is not None else _local_date_iso(s_dl, cfg)
+        out.append({
+            "id": d["did"],
+            "decision": d["question"],
+            "from": folder_to_name.get(d["bot"], d["bot"]),
+            "deadline": dec_mod.fmt_deadline(raw_dl, cfg, now),
+            "options": " / ".join(d.get("options") or []),
+            "_due": due_iso,
+        })
+    return out, ""
+
+
 def _parse_pending_decisions(root: Path) -> list[dict[str, str]]:
     p = root / "shared" / "pending-decisions.md"
     if not p.is_file():
@@ -234,21 +402,33 @@ def _parse_pending_decisions(root: Path) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
     for line in read_text(p).splitlines():
         s = line.strip()
+        if s.startswith("## Resolved"):
+            break
         if not s.startswith("|") or s.startswith("| # ") or s.startswith("| Decision") or s.startswith("|---"):
             continue
-        cells = [c.strip() for c in s.strip("|").split("|")]
+        cells = [c.strip() for c in re.split(r"(?<!\\)\|", s.strip("|"))]
         if not cells or all(_SEP_CELL_RE.match(c) for c in cells):
             continue
         if len(cells) >= 4:
-            # Support either `| # | Decision | From | Deadline | Options |` or 4-col table
-            if cells[0].isdigit() and len(cells) >= 5:
+            # Support `| D-1 | Decision | From | Deadline | Options |`, `| 1 | ... |`, or 4-col table
+            if (cells[0].isdigit() or re.fullmatch(r"D-\d+", cells[0], re.I)) and len(cells) >= 5:
+                did_val = cells[0].upper() if cells[0].upper().startswith("D-") else ""
                 dec, frm, dl, opts = cells[1], cells[2], cells[3], cells[4]
             elif cells[0] == "#":
                 continue
             else:
+                did_val = ""
                 dec, frm, dl, opts = cells[0], cells[1], cells[2], cells[3]
             if dec and dec.lower() not in ("none", "—", "-") and not _SEP_CELL_RE.match(dec):
-                out.append({"decision": _plain(dec), "from": _plain(frm), "deadline": _plain(dl), "options": _plain(opts)})
+                item: dict[str, str] = {
+                    "decision": _plain(dec),
+                    "from": _plain(frm),
+                    "deadline": _plain(dl),
+                    "options": _plain(opts),
+                }
+                if did_val:
+                    item["id"] = did_val
+                out.append(item)
     return out
 
 
@@ -257,10 +437,10 @@ def _desk_updated_date(text: str) -> str:
     return m.group(1) if m else "?"
 
 
-def _load_seen(path: Path) -> dict[str, str]:
+def _load_seen(path: Path) -> dict[str, Any]:
     try:
         d = json.loads(read_text(path))
-        return {k: str(v) for k, v in d.items()} if isinstance(d, dict) else {}
+        return d if isinstance(d, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -288,6 +468,7 @@ def build_model(
     r = Path(root)
     cfg = load_config(r)
     rslug = cfg_router_slug(cfg)
+    owner_name = str((cfg.get("owner") or {}).get("name") or "Owner").strip() or "Owner"
     t = now if now is not None else now_local(cfg)
     today = t.date()
     todo_re = _todo_pattern(cfg)
@@ -306,6 +487,7 @@ def build_model(
     by_folder = {str(b.get("folder") or "").lower(): b for b in botd_data.get("bots", [])}
     st_map = botd_data.get("threadStatus") or {}
     folder_to_name = {row["folder"].lower(): row["name"] for row in reg}
+    closed_dec_ids = dec_mod.closed_decision_ids(r)
 
     # Unsent bus digest items & probe summaries
     bus_err = ""
@@ -327,6 +509,7 @@ def build_model(
 
     queued: dict[str, list[str]] = {}
     system_queued: list[str] = []
+    maintenance_lines: list[str] = []
     worker_folders = {row["folder"].lower() for row in reg if row["folder"].lower() != rslug}
     settled_names: list[str] = []
     bus_items_manifest: list[dict[str, Any]] = []
@@ -343,6 +526,11 @@ def build_model(
         hl = str(row.get("headline") or row.get("subject") or "").strip()
         if not hl:
             continue
+        if frm == "probe:health-gate" and "size" in str(row.get("id") or "").lower():
+            m_clean = _plain(hl)
+            if m_clean and m_clean not in maintenance_lines:
+                maintenance_lines.append(m_clean)
+            continue
         if frm in worker_folders:
             key_name = folder_to_name.get(frm, frm)
             queued.setdefault(key_name, []).append(hl)
@@ -350,7 +538,13 @@ def build_model(
             prefix = f"{frm}: " if frm not in (rslug, "") else ""
             system_queued.append(f"{prefix}{hl}")
 
+    for sw in botd_data.get("sizeWarnings") or []:
+        sw_clean = _plain(str(sw))
+        if sw_clean and sw_clean not in maintenance_lines:
+            maintenance_lines.append(sw_clean)
+
     tiles: list[dict[str, Any]] = []
+    action_todos_raw: list[dict[str, Any]] = []
     for row in reg:
         folder = row["folder"].lower()
         if folder == rslug:
@@ -367,9 +561,10 @@ def build_model(
             except ValueError:
                 desk_stale = True
 
-        open_items = sec.get("Open requests", [])
-        needs = [_parse_step(x, todo_re) for x in open_items if todo_re.match(x)]
-        todos = [{"raw": x, "step": _parse_step(x, todo_re)} for x in open_items if todo_re.match(x)]
+        open_items = [x for x in sec.get("Open requests", []) if not _plain(x).lower().startswith("none")]
+        is_need = lambda x: bool(todo_re.match(x)) and not _references_only_closed_decisions(_plain(x), closed_dec_ids)
+        needs = [_parse_step(x, todo_re) for x in open_items if is_need(x)]
+        todos = [{"raw": x, "step": _parse_step(x, todo_re)} for x in open_items if is_need(x)]
         other_open = [_plain(x) for x in open_items if not todo_re.match(x)]
         recent = [x for x in sec.get("Last 7 days", []) if not NOISE_RE.search(x)]
         latest = queued.get(row["name"], []) or queued.get(folder, [])
@@ -412,6 +607,15 @@ def build_model(
                 "always": True,
                 "step": {"do": f"Answer the waiting prompt in the {row['name']} thread", "detail": f"{pend_req} waiting request(s)", "links": []},
             })
+        for n_item in needs:
+            item_links = list(n_item.get("links") or [])
+            action_todos_raw.append({
+                "do": n_item["do"],
+                "detail": n_item.get("detail") or "",
+                "sources": [row["name"]],
+                "links": item_links + links[:1],
+                "_matchHrefs": [lk["href"] for lk in item_links if lk.get("href")],
+            })
         failed_titles = [
             str((f.get("title") if isinstance(f, dict) else f) or "untitled task")
             for f in failed_list
@@ -445,6 +649,49 @@ def build_model(
         )
     )
 
+    # Durable Workflows (read-only from botd-status.json)
+    wf_raw = botd_data.get("workflows") if isinstance(botd_data.get("workflows"), dict) else {}
+    wf_asks: list[dict[str, Any]] = []
+    for a in wf_raw.get("openAsks") or []:
+        dl_iso = a.get("deadline") or ""
+        dl_label = _fmt_ts_short(dl_iso, cfg, today) if dl_iso else "—"
+        wf_asks.append({
+            "runId": a.get("runId") or "",
+            "waitName": a.get("waitName") or "",
+            "workflow": a.get("workflow") or "",
+            "title": _plain(str(a.get("title") or "Workflow approval")),
+            "kind": str(a.get("kind") or ""),
+            "summary": _clip(str(a.get("summary") or ""), 160),
+            "choices": " / ".join(str(c) for c in (a.get("choices") or [])),
+            "deadline": dl_label,
+            "_due": _local_date_iso(dl_iso, cfg),
+            "href": _workflows_link(cfg, a.get("runId")) or "",
+        })
+    wf_runs: list[dict[str, Any]] = []
+    for w in wf_raw.get("latest") or []:
+        st_w = str(w.get("status") or "unknown").lower()
+        badge_cls, badge_lbl = {
+            "skipped": ("ok", "0-tok OK"),
+            "completed": ("ok", "Done"),
+            "waiting": ("warn", "Needs you"),
+            "running": ("acc", "Running"),
+            "paused": ("bad", "Paused"),
+            "stopped": ("", "Stopped"),
+            "cancelled": ("", "Cancelled"),
+        }.get(st_w, ("", st_w))
+        wf_runs.append({
+            "runId": w.get("runId") or "",
+            "workflow": str(w.get("workflow") or ""),
+            "status": st_w,
+            "badgeClass": badge_cls,
+            "badgeLabel": badge_lbl,
+            "when": _fmt_ts_short(w.get("endedAt") or w.get("updatedAt") or w.get("startedAt"), cfg, today),
+            "summary": _clip(str(w.get("detail") or w.get("title") or ""), 130),
+            "href": _workflows_link(cfg, w.get("runId")) or "",
+        })
+
+    decs, dec_err = _load_decisions(r, cfg, folder_to_name, t)
+
     alerts: list[str] = []
     alert_keys: list[str] = []
     if botd_data.get("dbConnected") is not True:
@@ -459,6 +706,13 @@ def build_model(
         bmsg = bus_err or str(botd_data.get("busError"))
         alerts.append(bmsg)
         alert_keys.append("Bus database unreadable")
+    if dec_err and not (bus_err or botd_data.get("busError")):
+        alerts.append(dec_err)
+        alert_keys.append("Bus database unreadable")
+    for pw in wf_raw.get("paused") or []:
+        msg = f"Workflow paused: {pw.get('workflow')} ({_clip(pw.get('detail') or 'failed step', 80)})"
+        alerts.append(msg)
+        alert_keys.append(f"Workflow paused: {pw.get('workflow')}@{pw.get('runId') or ''}")
     for ft in botd_data.get("failedTasks", []):
         msg = f"Task failed: {ft.get('title')} ({_clip(ft.get('lastRunError') or 'error', 80)})"
         alerts.append(msg)
@@ -478,15 +732,21 @@ def build_model(
         alert_keys.append(f"Probe {pid}: {fp.get('status') or 'error'}")
 
     return {
-        "schema": "t3po-dashboard/v1",
+        "schema": "t3po-dashboard/v2",
         "title": title,
         "generated": t.strftime("%a %d %b %H:%M"),
         "alerts": alerts[:6],
         "_alertKeys": alert_keys[:6],
-        "decisions": _parse_pending_decisions(r),
+        "decisions": decs,
+        "workflowAsks": wf_asks,
+        "workflowRuns": wf_runs,
+        "workflowsUrl": _workflows_link(cfg) or "",
+        "actionTodos": _dedupe_action_todos(action_todos_raw, owner_name),
+        "maintenance": maintenance_lines,
         "tiles": tiles,
         "routerName": cfg_router_name(cfg),
         "systemUpdates": [_plain(x) for x in system_queued],
+        "_ownerName": owner_name,
         "_settled": settled_names,
         "_systemQueue": system_queued,
         "_routerName": cfg_router_name(cfg),
@@ -496,29 +756,38 @@ def build_model(
     }
 
 
-def digest_view(model: dict[str, Any], slot: str, seen: dict[str, str]) -> tuple[dict[str, Any], dict[str, str]]:
+def digest_view(model: dict[str, Any], slot: str, seen: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     today: dt.date = model["_today"]
     morning = model["_morningSlot"]
+    owner_name = str(model.get("_ownerName") or "")
     is_morning = slot == morning
-    new_seen = {
-        k: v
-        for k, v in seen.items()
-        if _iso_age_days(v, today) <= SEEN_KEEP_DAYS
-    }
+    new_seen: dict[str, Any] = {}
+    for k, v in seen.items():
+        last_s = str(v.get("last") if isinstance(v, dict) else v)
+        if _iso_age_days(last_s, today) <= SEEN_KEEP_DAYS:
+            new_seen[k] = v
 
     cards: list[dict[str, Any]] = []
     quiet: list[str] = []
+    action_todos_raw: list[dict[str, Any]] = []
 
     for tile in model["tiles"]:
         shown_needs: list[dict[str, Any]] = []
         for td in tile["_todos"]:
             key = f"{tile['id']}::{td['raw'].strip().lower()}"
-            dates = _extract_dates(td["raw"], today)
-            due_soon = any(0 <= (d - today).days <= DUE_DAYS for d in dates)
-            first_time = key not in new_seen
+            due_soon = _due_soon(td["raw"], today)
+            first_time = key not in seen
+            new_seen[key] = today.isoformat()
             if td.get("always") or is_morning or due_soon or first_time:
                 shown_needs.append(td["step"])
-                new_seen[key] = today.isoformat()
+                item_links = list(td["step"].get("links") or [])
+                action_todos_raw.append({
+                    "do": td["step"]["do"],
+                    "detail": td["step"].get("detail") or "",
+                    "sources": [tile["title"]],
+                    "links": item_links + (tile["links"][:1] if tile.get("links") else []),
+                    "_matchHrefs": [lk["href"] for lk in item_links if lk.get("href")],
+                })
 
         q_items: list[str] = tile["_queued"]
         failed: list[str] = tile["_failed"]
@@ -562,6 +831,24 @@ def digest_view(model: dict[str, Any], slot: str, seen: dict[str, str]) -> tuple
             "links": [],
         })
 
+    # Decisions & workflow asks force a digest on first sight, morning slot, or within 2 days of deadline.
+    decisions_due = False
+    for dec in model.get("decisions") or []:
+        if not dec.get("id"):
+            decisions_due = True
+            continue
+        dk = _seen_key("decision", dec["id"])
+        first = dk not in seen
+        new_seen[dk] = today.isoformat()
+        decisions_due = decisions_due or first or is_morning or _due_soon(dec.get("_due") or dec.get("deadline") or "", today)
+
+    wf_asks_due = False
+    for ask in model.get("workflowAsks") or []:
+        wk = _seen_key("wfask", f"{ask.get('runId')}:{ask.get('waitName')}")
+        first = wk not in seen
+        new_seen[wk] = today.isoformat()
+        wf_asks_due = wf_asks_due or first or is_morning or _due_soon(ask.get("_due") or "", today)
+
     settled_list: list[str] = model["_settled"]
     settled_line = (
         f"Settled {len(settled_list)} quiet bot thread(s) ({', '.join(settled_list)})"
@@ -569,16 +856,23 @@ def digest_view(model: dict[str, Any], slot: str, seen: dict[str, str]) -> tuple
         else ""
     )
     out = {
-        "schema": "t3po-digest/v1",
+        "schema": "t3po-digest/v2",
         "title": model["title"],
         "slot": slot,
         "generated": model["generated"],
         "alerts": model["alerts"],
         "decisions": model["decisions"],
+        "workflowAsks": model.get("workflowAsks") or [],
+        "workflowRuns": model.get("workflowRuns") or [],
+        "workflowsUrl": model.get("workflowsUrl") or "",
+        "actionTodos": _dedupe_action_todos(action_todos_raw, owner_name),
+        "maintenance": model.get("maintenance") or [],
         "cards": cards,
         "quiet": quiet,
         "settled": settled_line,
         "busDigestItems": model["_busDigestItems"],
+        "_decisionsDue": decisions_due,
+        "_workflowAsksDue": wf_asks_due,
     }
     return out, new_seen
 
@@ -615,9 +909,9 @@ def _page(title: str, parts: list[str]) -> str:
     )
 
 
-def _section(title: str, note: str, body: str) -> str:
+def _section(title: str, note: str, body: str, note_html_raw: str = "") -> str:
     e = html.escape
-    note_html = f"<span class='t3po-sec-note'>{e(note)}</span>" if note else ""
+    note_html = note_html_raw or (f"<span class='t3po-sec-note'>{e(note)}</span>" if note else "")
     return (
         f"<div class='t3po-section'><div class='t3po-sec-head'>"
         f"<h2 class='t3po-sec-title'>{e(title)}</h2>{note_html}</div>{body}</div>"
@@ -635,12 +929,119 @@ def _counts_html(pairs: list[tuple[str, int]]) -> str:
     )
 
 
+def _decisions_html(d: dict[str, Any]) -> str:
+    """Action-first top box: workflow approvals, open D-<n> decisions, and deduped action to-dos."""
+    e = html.escape
+    wf_asks = d.get("workflowAsks") or []
+    decs = d.get("decisions") or []
+    todos = d.get("actionTodos") or []
+    total = len(wf_asks) + len(decs) + len(todos)
+
+    blocks: list[str] = []
+    if wf_asks:
+        if decs or todos:
+            blocks.append("<div class='ny-sub'>Workflow approvals</div>")
+        w_rows: list[str] = []
+        for a in wf_asks:
+            sub = f"<div class='ny-meta'>{e(a['summary'])}</div>" if a.get("summary") else ""
+            act = _a_html([{"label": "Answer", "href": a["href"]}]) if a.get("href") else ""
+            w_rows.append(
+                f"<tr><td><span class='badge acc'>ASK</span></td>"
+                f"<td><b>{e(a['title'])}</b>{sub}</td>"
+                f"<td class='mono'>{e(a['workflow'])}</td>"
+                f"<td class='num'>{e(a.get('deadline') or '—')}</td>"
+                f"<td class='act'>{act}</td></tr>"
+            )
+        blocks.append(
+            "<table class='ledger'><thead><tr><th>Type</th><th>Approval</th><th>Workflow</th>"
+            f"<th class='num'>Expires</th><th class='act'>Action</th></tr></thead><tbody>{''.join(w_rows)}</tbody></table>"
+        )
+
+    if decs:
+        if wf_asks or todos:
+            blocks.append("<div class='ny-sub'>Open decisions</div>")
+        rows = "".join(
+            f"<tr><td class='num'>{e(x.get('id') or str(i))}</td><td><b>{e(x['decision'])}</b></td><td>{e(x['from'])}</td>"
+            f"<td class='mut'>{e(x['deadline']) if x['deadline'] and x['deadline'].lower() != 'none' else '—'}</td>"
+            f"<td class='mut'>{e(x['options'])}</td></tr>"
+            for i, x in enumerate(decs, 1)
+        )
+        blocks.append(
+            "<table class='ledger'><thead><tr><th class='num'>#</th><th>Decision</th><th>From</th>"
+            f"<th>Deadline</th><th>Options</th></tr></thead><tbody>{rows}</tbody></table>"
+        )
+
+    if todos:
+        if wf_asks or decs:
+            blocks.append("<div class='ny-sub'>Action items</div>")
+        t_rows: list[str] = []
+        for x in todos:
+            src_lbl = " · ".join(x.get("sources") or [])
+            badge = f"<span class='badge'>{e(src_lbl)}</span>" if src_lbl else "<span></span>"
+            why = f" <span class='why'>{e(x['detail'])}</span>" if x.get("detail") else ""
+            lks = _a_html(x.get("links") or [], " ")
+            t_rows.append(
+                f"<div class='ny-todo'>{badge}<span class='do'>{e(x['do'])}{why}</span>"
+                f"<span class='ny-todo-lk'>{lks}</span></div>"
+            )
+        blocks.append("".join(t_rows))
+
+    body = "".join(blocks) if blocks else "<p class='t3po-decisions-empty'>None</p>"
+    return (
+        "<div class='t3po-section'><div class='t3po-decisions-box'><div class='t3po-decisions-head'>"
+        f"<h2 class='t3po-decisions-title'>Needs you &amp; Decisions</h2><span class='t3po-sec-note'>{total} pending</span></div>"
+        f"{body}</div></div>"
+    )
+
+
+def _workflows_html(d: dict[str, Any]) -> str:
+    runs = d.get("workflowRuns") or []
+    if not runs:
+        return ""
+    e = html.escape
+    rows: list[str] = []
+    for w in runs:
+        href = w.get("href") or ""
+        name_cell = (
+            f"<a href='{e(href, quote=True)}'><b>{e(w['workflow'])}</b></a>"
+            if href and SAFE_HREF_RE.match(href)
+            else f"<b>{e(w['workflow'])}</b>"
+        )
+        rows.append(
+            f"<tr><td>{name_cell}</td>"
+            f"<td><span class='badge {e(w['badgeClass'])}'>{e(w['badgeLabel'])}</span></td>"
+            f"<td class='num'>{e(w['when'])}</td>"
+            f"<td class='mut'>{e(w['summary'])}</td></tr>"
+        )
+    wf_url = d.get("workflowsUrl") or ""
+    link_html = f" · {_a_html([{'label': 'Workflows', 'href': wf_url}])}" if wf_url else ""
+    note_raw = f"<span class='t3po-sec-note'>{len(runs)} tracked{link_html}</span>"
+    return _section(
+        "Workflows & probes",
+        "",
+        "<table class='ledger'><thead><tr><th>Workflow</th><th>State</th><th class='num'>Last run</th>"
+        f"<th>Latest result</th></tr></thead><tbody>{''.join(rows)}</tbody></table>",
+        note_html_raw=note_raw,
+    )
+
+
+def _maintenance_html(d: dict[str, Any]) -> str:
+    items = d.get("maintenance") or []
+    if not items:
+        return ""
+    e = html.escape
+    joined = " · ".join(_clip(x, 120) for x in items[:6])
+    more = f" (+{len(items) - 6} more)" if len(items) > 6 else ""
+    return f"<div class='maint'>Maintenance: {e(joined)}{e(more)}</div>"
+
+
 def _head_html(d: dict[str, Any]) -> list[str]:
     e = html.escape
     parts = [
         f"<div class='t3po-wrap'><div class='t3po-head'><h1 class='t3po-title'>{e(d['title'])}</h1>"
         f"<span class='t3po-scope'>{e(d['generated'])}</span></div>"
     ]
+    parts.append(_decisions_html(d))
     if d.get("alerts"):
         rows = "".join(
             f"<tr><td><span class='badge bad'>ALERT</span></td><td>{e(a)}</td></tr>"
@@ -655,29 +1056,6 @@ def _head_html(d: dict[str, Any]) -> list[str]:
             )
         )
     return parts
-
-
-def _decisions_html(d: dict[str, Any]) -> str:
-    e = html.escape
-    decs = d.get("decisions") or []
-    if decs:
-        rows = "".join(
-            f"<tr><td class='num'>{i}</td><td><b>{e(x['decision'])}</b></td><td>{e(x['from'])}</td>"
-            f"<td class='mut'>{e(x['deadline']) if x['deadline'] and x['deadline'].lower() != 'none' else '—'}</td>"
-            f"<td class='mut'>{e(x['options'])}</td></tr>"
-            for i, x in enumerate(decs, 1)
-        )
-        body = (
-            "<table class='ledger'><thead><tr><th class='num'>#</th><th>Decision</th><th>From</th>"
-            f"<th>Deadline</th><th>Options</th></tr></thead><tbody>{rows}</tbody></table>"
-        )
-    else:
-        body = "<p class='t3po-decisions-empty'>None</p>"
-    return (
-        "<div class='t3po-section'><div class='t3po-decisions-box'><div class='t3po-decisions-head'>"
-        f"<h2 class='t3po-decisions-title'>Decisions</h2><span class='t3po-sec-note'>{len(decs)} pending</span></div>"
-        f"{body}</div></div>"
-    )
 
 
 def _row_start(title: str, state: str, tag: str, links: list[dict[str, str]]) -> str:
@@ -703,19 +1081,19 @@ def draw_full(d: dict[str, Any]) -> str:
     e = html.escape
     parts = _head_html(d)
     tiles = d["tiles"]
-    parts.append(
-        _section(
-            "Summary",
-            "",
-            _counts_html([
-                ("Bots", len(tiles)),
-                ("Needs you", sum(t["state"] == "needs-you" for t in tiles)),
-                ("Running", sum(t.get("run") == "running" for t in tiles)),
-                ("Failed tasks", sum(t.get("failedTasks", 0) for t in tiles)),
-                ("Decisions", len(d.get("decisions") or [])),
-            ]),
-        )
-    )
+    wf_runs = d.get("workflowRuns") or []
+    needs_total = len(d.get("workflowAsks") or []) + len(d.get("decisions") or []) + len(d.get("actionTodos") or [])
+    summary_pairs: list[tuple[str, int]] = [
+        ("Needs you", needs_total),
+        ("Bots", len(tiles)),
+        ("Running", sum(t.get("run") == "running" for t in tiles)),
+        ("Failed tasks", sum(t.get("failedTasks", 0) for t in tiles)),
+    ]
+    summary_pairs.append(("Workflows", len(wf_runs)) if wf_runs else ("Decisions", len(d.get("decisions") or [])))
+    parts.append(_section("Summary", "", _counts_html(summary_pairs)))
+    wf_sec = _workflows_html(d)
+    if wf_sec:
+        parts.append(wf_sec)
     if tiles:
         rows = ["<div class='rows'>"]
         for t in tiles:
@@ -743,9 +1121,15 @@ def draw_full(d: dict[str, Any]) -> str:
             )
             rows.append("".join(body))
         rows.append("</div>")
-        parts.append(_section("Bots", f"{len(tiles)} worker thread(s)", "".join(rows)))
+        parts.append(_section("Bots", f"{len(tiles)} worker thread(s)", "".join(rows) + _maintenance_html(d)))
     else:
-        parts.append(_section("Bots", "0 workers", "<p class='t3po-decisions-empty'>No worker bots configured yet. Add one with `t3po add-bot`.</p>"))
+        parts.append(
+            _section(
+                "Bots",
+                "0 workers",
+                "<p class='t3po-decisions-empty'>No worker bots configured yet. Add one with `t3po add-bot`.</p>" + _maintenance_html(d),
+            )
+        )
     sys_updates = d.get("systemUpdates") or []
     if sys_updates:
         recent_sys = list(reversed(sys_updates))
@@ -761,7 +1145,6 @@ def draw_full(d: dict[str, Any]) -> str:
             + "</ul></div></div>"
         )
         parts.append(_section("System", f"{len(sys_updates)} digest notice(s)", sys_row))
-    parts.append(_decisions_html(d))
     parts.append("</div>")
     return _page(d["title"], parts)
 
@@ -770,19 +1153,19 @@ def draw_digest(d: dict[str, Any]) -> str:
     e = html.escape
     parts = _head_html(d)
     cards = d["cards"]
-    parts.append(
-        _section(
-            "Summary",
-            f"slot {d['slot']}" if d.get("slot") else "",
-            _counts_html([
-                ("Updates", len(cards)),
-                ("Needs you", sum(c["state"] == "needs-you" for c in cards)),
-                ("Failed", sum(c["state"] == "failed" for c in cards)),
-                ("Quiet", len(d["quiet"])),
-                ("Decisions", len(d.get("decisions") or [])),
-            ]),
-        )
-    )
+    wf_runs = d.get("workflowRuns") or []
+    needs_total = len(d.get("workflowAsks") or []) + len(d.get("decisions") or []) + len(d.get("actionTodos") or [])
+    summary_pairs: list[tuple[str, int]] = [
+        ("Needs you", needs_total),
+        ("Updates", len(cards)),
+        ("Failed", sum(c["state"] == "failed" for c in cards)),
+        ("Quiet", len(d["quiet"])),
+    ]
+    summary_pairs.append(("Workflows", len(wf_runs)) if wf_runs else ("Decisions", len(d.get("decisions") or [])))
+    parts.append(_section("Summary", f"slot {d['slot']}" if d.get("slot") else "", _counts_html(summary_pairs)))
+    wf_sec = _workflows_html(d)
+    if wf_sec:
+        parts.append(wf_sec)
     body_parts: list[str] = []
     if cards:
         body_parts.append("<div class='rows'>")
@@ -804,9 +1187,11 @@ def draw_digest(d: dict[str, Any]) -> str:
         body_parts.append(f"<div class='quiet'>Quiet: {e(', '.join(d['quiet']))}</div>")
     if d.get("settled"):
         body_parts.append(f"<div class='quiet'>{e(d['settled'])}</div>")
+    maint = _maintenance_html(d)
+    if maint:
+        body_parts.append(maint)
     if body_parts:
         parts.append(_section("Updates", f"{len(cards)} changed", "".join(body_parts)))
-    parts.append(_decisions_html(d))
     parts.append("</div>")
     return _page(d["title"], parts)
 
@@ -829,9 +1214,10 @@ def run_digest_preflight(
     od = out_dir if out_dir is not None else router_state_dir(r, cfg)
     model = build_model(r, title=title, status_data=status_data, now=now)
     dg, _ = digest_view(model, norm_slot, _load_seen(od / "digest-seen.json"))
-    has_content = bool(dg["cards"] or dg["decisions"] or dg["alerts"])
+    has_content = bool(dg["cards"] or dg["_decisionsDue"] or dg["_workflowAsksDue"] or dg["alerts"])
     summary = (
-        f"{len(dg['cards'])} card(s), {len(dg['decisions'])} decision(s), {len(dg['alerts'])} alert(s)"
+        f"{len(dg['cards'])} card(s), {len(dg['decisions'])} decision(s), "
+        f"{len(dg.get('workflowAsks') or [])} workflow ask(s), {len(dg['alerts'])} alert(s)"
         if has_content
         else "nothing to send"
     )
@@ -864,9 +1250,12 @@ def render_dashboard(
     if view == "digest":
         seen_file = od / "digest-seen.json"
         dg, new_seen = digest_view(model, slot, _load_seen(seen_file))
-        if not (dg["cards"] or dg["decisions"] or dg["alerts"]):
+        if not (dg["cards"] or dg["_decisionsDue"] or dg["_workflowAsksDue"] or dg["alerts"]):
             return {"exitCode": 4, "summary": "nothing to send"}
-        summary = f"digest ready ({len(dg['cards'])} cards, {len(dg['decisions'])} decisions, {len(dg['alerts'])} alerts)"
+        summary = (
+            f"digest ready ({len(dg['cards'])} cards, {len(dg['decisions'])} decisions, "
+            f"{len(dg.get('workflowAsks') or [])} workflow asks, {len(dg['alerts'])} alerts)"
+        )
         if preflight:
             return {"exitCode": 0, "summary": summary, "data": _public(dg)}
         pub = _public(dg)

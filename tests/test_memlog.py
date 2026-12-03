@@ -312,7 +312,10 @@ class T3poMemlogTests(unittest.TestCase):
         c = bus.connect(db)
         assert c is not None
         try:
-            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], bus.BUS_SCHEMA_VERSION)
+            self.assertIsNotNone(
+                c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='decisions'").fetchone()
+            )
             hits = c.execute(
                 "SELECT m.id FROM messages_fts f JOIN messages m ON m.rowid = f.rowid WHERE messages_fts MATCH '\"BodyTokenZebra\"'"
             ).fetchall()

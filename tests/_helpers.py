@@ -83,6 +83,9 @@ def create_fixture_t3_db(
     requests: list[dict[str, Any]] | None = None,
     tasks: list[dict[str, Any]] | None = None,
     pending_webhooks: list[dict[str, Any]] | None = None,
+    workflow_runs: list[dict[str, Any]] | None = None,
+    workflow_steps: list[dict[str, Any]] | None = None,
+    workflow_waits: list[dict[str, Any]] | None = None,
 ) -> Path:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     if db_path.exists():
@@ -170,6 +173,95 @@ def create_fixture_t3_db(
                 "INSERT INTO scheduled_task_webhook_pending (delivery_id, task_id, coalesce_key, due_at, state) VALUES (?,?,?,?,?)",
                 (pw["delivery_id"], pw.get("task_id"), pw.get("coalesce_key"), pw.get("due_at"), pw.get("state", "pending")),
             )
+        if workflow_runs is not None or workflow_steps is not None or workflow_waits is not None:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS workflow_runs (
+                    run_id TEXT PRIMARY KEY,
+                    workflow TEXT NOT NULL,
+                    version INTEGER DEFAULT 1,
+                    title TEXT,
+                    status TEXT NOT NULL,
+                    detail TEXT,
+                    pauses INTEGER DEFAULT 0,
+                    held INTEGER DEFAULT 0,
+                    started_at TEXT,
+                    updated_at TEXT,
+                    ended_at TEXT,
+                    tags_json TEXT DEFAULT '[]',
+                    subject_url TEXT
+                );
+                CREATE TABLE IF NOT EXISTS workflow_steps (
+                    run_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    kind TEXT,
+                    status TEXT NOT NULL,
+                    thread_id TEXT,
+                    started_at TEXT,
+                    PRIMARY KEY (run_id, name)
+                );
+                CREATE TABLE IF NOT EXISTS workflow_waits (
+                    run_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    workflow TEXT NOT NULL,
+                    token TEXT,
+                    request_json TEXT,
+                    deadline TEXT,
+                    opened_at TEXT,
+                    signalled_at TEXT,
+                    PRIMARY KEY (run_id, name)
+                );
+                """
+            )
+            for wr in workflow_runs or []:
+                conn.execute(
+                    """INSERT INTO workflow_runs
+                       (run_id, workflow, version, title, status, detail, pauses, held, started_at, updated_at, ended_at, tags_json, subject_url)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        wr["run_id"],
+                        wr["workflow"],
+                        int(wr.get("version", 1)),
+                        wr.get("title") or wr["workflow"],
+                        wr.get("status", "completed"),
+                        wr.get("detail") or "",
+                        int(wr.get("pauses", 0)),
+                        1 if wr.get("held") else 0,
+                        wr.get("started_at", "2026-06-01T08:00:00Z"),
+                        wr.get("updated_at", "2026-06-01T08:01:00Z"),
+                        wr.get("ended_at"),
+                        json.dumps(wr.get("tags") or []),
+                        wr.get("subject_url"),
+                    ),
+                )
+            for ws in workflow_steps or []:
+                conn.execute(
+                    "INSERT INTO workflow_steps (run_id, name, kind, status, thread_id, started_at) VALUES (?,?,?,?,?,?)",
+                    (
+                        ws["run_id"],
+                        ws["name"],
+                        ws.get("kind", "agent"),
+                        ws.get("status", "running"),
+                        ws.get("thread_id"),
+                        ws.get("started_at", "2026-06-01T08:00:00Z"),
+                    ),
+                )
+            for ww in workflow_waits or []:
+                conn.execute(
+                    """INSERT INTO workflow_waits
+                       (run_id, name, workflow, token, request_json, deadline, opened_at, signalled_at)
+                       VALUES (?,?,?,?,?,?,?,?)""",
+                    (
+                        ww["run_id"],
+                        ww["name"],
+                        ww["workflow"],
+                        ww.get("token", "SECRET-WAIT-TOKEN"),
+                        json.dumps(ww["request"]) if isinstance(ww.get("request"), dict) else ww.get("request_json"),
+                        ww.get("deadline"),
+                        ww.get("opened_at", "2026-06-01T08:00:00Z"),
+                        ww.get("signalled_at"),
+                    ),
+                )
         conn.commit()
     finally:
         conn.close()

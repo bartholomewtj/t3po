@@ -1665,6 +1665,14 @@ def query_events(
     lim = max(1, min(int(limit), MAX_QUERY_ROWS))
     conn = _open_events_ro(r, bot_slug)
     try:
+        # Warm up FTS5 vtable construction BEFORE installing the read-only authorizer:
+        # older SQLite builds (e.g. 3.39 in Python 3.10.11 on macOS/Windows) invoke
+        # `fts5()` internally during `fts5InitVtab`, while keeping `fts5()` denied to user SQL.
+        if _table_exists(conn, "events_fts"):
+            try:
+                conn.execute("SELECT 1 FROM events_fts LIMIT 0").fetchall()
+            except sqlite3.Error:
+                pass
         conn.set_authorizer(_ro_authorizer)
         deadline = time.monotonic() + max(0.2, float(timeout_s))
 

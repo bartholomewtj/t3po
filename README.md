@@ -43,9 +43,10 @@ flowchart TD
     end
 
     subgraph ControlPlane["Local Control Plane (Python Stdlib + SQLite WAL)"]
-        BUS[("shared/bus.sqlite: messages · wake_reservations · probe_state · wake_log")]
+        BUS[("shared/bus.sqlite: messages · messages_fts · wake_reservations · probe_state · probe_runs · wake_log")]
+        LOG[("<bot>/state/events.sqlite: isolated L2 log + FTS5")]
         DESK["router/state/desk/<bot>.md (router-owned)"]
-        SNAP["botd snapshot -> state/journal-auto.md (fenced)"]
+        SNAP["botd snapshot -> state/journal-auto.md (fenced + L1 index)"]
         REND["dashboard renderer (--preflight read-only | HTML)"]
         DISP["t3po dispatch (BEGIN IMMEDIATE reserve + admission gate)"]
     end
@@ -62,6 +63,7 @@ flowchart TD
     P1 --> BUS
     P2 --> BUS
     BUS -- "passive (0 tokens)" --> SNAP
+    LOG -- "L1 index (0 tokens)" --> SNAP
     BUS -- "digest (0 tokens)" --> REND
     DESK --> REND
     BUS -- "now" --> DISP
@@ -69,6 +71,7 @@ flowchart TD
     G1 -- "admitted" --> WH
     WH --> BOTS
     BOTS -- "bus inbox / ack (--revision)" --> BUS
+    BOTS -- "t3po log (read-only FTS5/SQL)" --> LOG
 ```
 
 ### Why `t3po` stays quiet and safe
@@ -79,6 +82,7 @@ flowchart TD
   - **Shadow mode on by default** for new worker bots (read-only for 3 runs until you approve flipping live via a question card).
   - Random-nonce `=== UNTRUSTED DATA ===` fences on all bus inbox messages, cwd sender verification, `t3_thread_read` verification for relayed high-risk approvals, and per-bot `.claude/settings.json` tool deny lists.
 - **Auto-settling quiet threads:** Fail-closed sweep settles idle worker threads when nothing waits for you, keeping your T3 sidebar calm (`t3po` itself is never auto-settled).
+- **Three-tier memory over immutable logs (`t3po log`):** Keeps `memory.md` tiny (<=4 KB L0 hot cache) while indexing each bot's own T3 runs, tool outputs, owner card answers, bus messages, and append-only `probe_runs` into a strictly isolated `<bot>/state/events.sqlite` (WAL + FTS5) with a 0-token L1 index in `state/journal-auto.md` and a read-only SQLite authorizer for agentic search/SQL.
 
 ---
 

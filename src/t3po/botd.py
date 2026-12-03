@@ -13,6 +13,7 @@ import json
 import re
 import secrets
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -41,7 +42,6 @@ HANDOFF_RUN_SLACK_S = 120
 PASSIVE_MAX_ITEMS = 5
 PASSIVE_MAX_BYTES = 1024
 
-TASK_FIELDS = ("status", "title", "schedule", "scheduledTaskId", "thread")
 TASK_STATUSES = {"active", "paused", "retired"}
 _HDR_RE = re.compile(r"^-\s+\*\*([A-Za-z]+):\*\*\s*(.*?)\s*$")
 DAY_NUM = {"sun": 0, "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6}
@@ -755,14 +755,56 @@ def compute_settle_candidates(
 
 # ---------- deterministic snapshots ----------
 
+JOURNAL_HOOK_HEAD = 10
+JOURNAL_HOOK_TAIL = 25
+
+
+def clip_journal_lines(text: str, *, head: int = JOURNAL_HOOK_HEAD, tail: int = JOURNAL_HOOK_TAIL) -> str:
+    """Keep both top header/state lines and newest tail lines so SessionStart/PreCompact
+    never drops recent entries when `state/journal.md` grows past its 40-line budget."""
+    lines = str(text or "").strip().splitlines()
+    if len(lines) <= head + tail:
+        return "\n".join(lines)
+    omitted = len(lines) - head - tail
+    return "\n".join([
+        *lines[:head],
+        f"... ({omitted} middle line(s) omitted; trim state/journal.md <= 40 lines) ...",
+        *lines[-tail:],
+    ])
+
+
+def _sync_memlog_best_effort(root: Path, slug: str, *, t3_db: Path | None = None) -> None:
+    try:
+        from . import memlog as _memlog
+        _memlog.sync_bot(root, slug, t3_db=t3_db)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _memlog_l1_lines(root: Path, slug: str) -> list[str]:
+    try:
+        from . import memlog as _memlog
+        launcher = root / "bin" / "t3po.py"
+        if launcher.is_file():
+            py_cmd = "python" if sys.platform == "win32" else "python3"
+            cli_prefix = f'{py_cmd} -I "{launcher}" log'
+        else:
+            cli_prefix = "t3po log"
+        return _memlog.format_l1_index(root, slug, cli_prefix=cli_prefix)
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def write_snapshot(
     root: Path | str,
     bot_slug: str,
     *,
     hook_output: bool = False,
     now: dt.datetime | None = None,
+    sync_memlog: bool = True,
+    t3_db: Path | None = None,
 ) -> dict[str, Any]:
-    """Deterministically generate `<bot>/state/journal-auto.md` (bounded/fenced passive notices)."""
+    """Deterministically generate `<bot>/state/journal-auto.md` (bounded/fenced passive notices + L1 index)."""
     r = Path(root)
     cfg = load_config(r)
     t = now if now is not None else now_local(cfg)
@@ -772,6 +814,8 @@ def write_snapshot(
     bot_dir = r / slug
     state_dir = bot_dir / "state"
     state_dir.mkdir(parents=True, exist_ok=True)
+    if sync_memlog and not (hook_output and not (state_dir / "events.sqlite").is_file()):
+        _sync_memlog_best_effort(r, slug, t3_db=t3_db)
 
     now_items = bus.inbox_messages(slug, root=r, include_passive=False)
     all_items = bus.inbox_messages(slug, root=r, include_passive=True)
@@ -803,6 +847,11 @@ def write_snapshot(
             used += len(entry.encode("utf-8"))
         lines.append(f"=== END UNTRUSTED DATA (nonce={nonce}) ===")
 
+    l1_lines = _memlog_l1_lines(r, slug)
+    if l1_lines:
+        lines.append("")
+        lines.extend(l1_lines)
+
     text = "\n".join(lines) + "\n"
     out_path = state_dir / "journal-auto.md"
     write_atomic(out_path, text)
@@ -810,7 +859,7 @@ def write_snapshot(
     result: dict[str, Any] = {"bot": slug, "path": str(out_path), "pendingNow": len(now_items), "passive": len(passive_items)}
     if hook_output:
         journal_p = state_dir / "journal.md"
-        journal_snippet = _clip(read_text(journal_p), 1800) if journal_p.is_file() else "(no state/journal.md yet)"
+        journal_snippet = clip_journal_lines(read_text(journal_p)) if journal_p.is_file() else "(no state/journal.md yet)"
         ctx = (
             f"t3po SessionStart snapshot for `{slug}`:\n"
             f"- Pending `now` bus items: {len(now_items)}\n"
@@ -826,12 +875,12 @@ def write_snapshot(
     return result
 
 
-def snapshot_all_bots(root: Path | str, *, now: dt.datetime | None = None) -> list[dict[str, Any]]:
+def snapshot_all_bots(root: Path | str, *, now: dt.datetime | None = None, t3_db: Path | None = None) -> list[dict[str, Any]]:
     r = Path(root)
     reg = parse_registry(r / "registry.md")
     out: list[dict[str, Any]] = []
     for row in reg:
         folder = row["folder"].lower()
         if (r / folder).is_dir():
-            out.append(write_snapshot(r, folder, now=now))
+            out.append(write_snapshot(r, folder, now=now, t3_db=t3_db))
     return out

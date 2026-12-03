@@ -104,14 +104,6 @@ def sanitize_slug(raw: str, max_len: int = 40) -> str:
     return (cleaned[:max_len].strip("-")) or "msg"
 
 
-def fill_placeholders(template: str, mapping: dict[str, str]) -> str:
-    """Single-pass longest-first placeholder replacement (no double expansion)."""
-    if not mapping:
-        return template
-    rx = re.compile("|".join(re.escape(k) for k in sorted(mapping, key=len, reverse=True)))
-    return rx.sub(lambda m: mapping[m.group(0)], template)
-
-
 def md_parts(text: str):
     """Yield ('text', line) or ('fence', opener, body_lines, closed) for fenced markdown."""
     fence = None

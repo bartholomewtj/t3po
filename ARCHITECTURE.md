@@ -16,7 +16,7 @@ Upgrading the engine is simply `git pull` in the engine repo followed by `python
 
 ## 2. SQLite Bus Schema (`shared/bus.sqlite`)
 
-SQLite runs in **WAL mode** (`busy_timeout=5000`, `synchronous=NORMAL`, `foreign_keys=ON`) with four tables:
+SQLite runs in **WAL mode** (`busy_timeout=5000`, `synchronous=NORMAL`, `foreign_keys=ON`) with five tables plus an FTS5 index:
 
 1. **`messages`** — durable queue replacing file-per-message inboxes:
    - Wake classes:
@@ -27,7 +27,20 @@ SQLite runs in **WAL mode** (`busy_timeout=5000`, `synchronous=NORMAL`, `foreign
    - Loop prevention: `bus send` exits `3` on ping-pong replies (`reply` to `reply`) or chains > 6 unless `--chain-reason` is passed.
 2. **`wake_reservations`** — durable per-bot concurrency reservations acquired inside `BEGIN IMMEDIATE` before every webhook POST (TTL 3m on normal `200`, extended to 10m on ambiguous timeout).
 3. **`probe_state`** — atomic watermarks and failure counters for deterministic gates (`digest-gate`, `health-gate`, `dispatch-dead`, and any custom local probes).
-4. **`wake_log`** — wake audit trail backing the per-bot hourly circuit breaker.
+4. **`probe_runs`** — append-only time-series log written inside `probe_commit` alongside `probe_state`, preserving historical probe summaries and `metrics_json` for trend queries.
+5. **`wake_log`** — wake audit trail backing the per-bot hourly circuit breaker.
+6. **`messages_fts`** — SQLite FTS5 external-content index over `messages` (`subject`, `headline`, `body`, `from_bot`, `to_bot`) kept in sync via triggers.
+
+---
+
+## 2b. Three-Tier Memory Hierarchy (`L0` / `L1` / `L2` — `t3po log`)
+
+- **L0 Hot Cache (0 hops):** `memory.md` (<= 4 KB standing facts, replacing superseded lines) and `state/journal.md` (<= 40 lines; `SessionStart` hooks clip head + tail so newest lines are never dropped).
+- **L1 Deterministic Index (1 hop, 0 LLM tokens):** `botd snapshot` appends a bounded (<= 2 KB), random-nonce-fenced recent-runs & owner-decisions index to `state/journal-auto.md`.
+- **L2 Immutable Event Log (unlimited):** `<bot>/state/events.sqlite` (WAL + FTS5) incrementally mirrors strictly scoped history:
+  - Worker `<slug>`: only `<slug>`'s own T3 thread(s) (active + `previous_thread_ids` / `rotation.md` lineage), bus messages involving `<slug>`, `<slug>`'s `probe_runs`, and `<slug>/state/memory-*.md` archives.
+  - Router: registered bot fleet threads + all bus/probe rows + `shared/decisions-log.md` + `shared/log/*.md` (never non-bot T3 threads).
+  - Query interface (`t3po log describe|search|read|query`): CWD-enforced per-bot scope, secret redaction at ingest, random-nonce `| `-prefixed untrusted output fencing, and strictly read-only SQLite authorizer (`mode=ro`, `PRAGMA query_only=ON`, single `SELECT`/`WITH` only, progress-handler timeout, row/byte caps).
 
 ---
 

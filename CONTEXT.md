@@ -11,8 +11,9 @@ Public standalone multi-bot orchestration engine for T3 Code (Windows, macOS, Li
 - `t3po_cli.py` — zero-install CLI entry point (`python -I /path/to/t3po/t3po_cli.py ...`).
 - `src/t3po/` — pure Python stdlib engine:
   - `config.py`, `core.py`, `platform_ops.py` — workspace config, helpers, Win/macOS/Linux adapters.
-  - `bus.py` — WAL SQLite message bus (`now`/`digest`/`passive`, dedupe, revision-checked `ack`, loop guard, untrusted fences).
-  - `t3db.py`, `botd.py` — read-only T3 `statev2.sqlite` inspection, fail-closed `settle-candidates`, `tasks-drift`, `snapshot`.
+  - `bus.py` — WAL SQLite message bus (`now`/`digest`/`passive`, dedupe, revision-checked `ack`, loop guard, untrusted fences, append-only `probe_runs`, FTS5 `messages_fts`).
+  - `t3db.py`, `botd.py` — read-only T3 `statev2.sqlite` inspection, fail-closed `settle-candidates`, `tasks-drift`, `snapshot` (head+tail journal clipping + 0-token L1 history index).
+  - `memlog.py` — per-bot isolated immutable event log (`<bot>/state/events.sqlite`, WAL + FTS5) with strictly read-only SQL authorizer, CWD isolation, secret scrubbing, and `t3po log` (`sync`, `describe`, `search`, `read`, `query`).
   - `dispatch.py` — admission-gated wake dispatcher, 0-token `digest-gate` and `health-gate`.
   - `dashboard.py`, `tracker.py` — lean digest + full compact dashboard + generic markdown-table HTML tracker.
   - `scheduler.py` — Windows Task Scheduler, macOS `launchd`, Linux `systemd --user` / `cron`, and `t3-only` mode.

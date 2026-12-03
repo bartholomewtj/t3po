@@ -2,7 +2,6 @@
 """Zero-install CLI launcher for t3po (works with `python -I t3po_cli.py ...`)."""
 from __future__ import annotations
 
-import os
 import sys
 from pathlib import Path
 

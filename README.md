@@ -43,9 +43,10 @@ flowchart TD
     end
 
     subgraph ControlPlane["Local Control Plane (Python Stdlib + SQLite WAL)"]
-        BUS[("shared/bus.sqlite: messages · wake_reservations · probe_state · wake_log")]
+        BUS[("shared/bus.sqlite: messages · messages_fts · wake_reservations · probe_state · probe_runs · wake_log")]
+        LOG[("<bot>/state/events.sqlite: isolated L2 log + FTS5")]
         DESK["router/state/desk/<bot>.md (router-owned)"]
-        SNAP["botd snapshot -> state/journal-auto.md (fenced)"]
+        SNAP["botd snapshot -> state/journal-auto.md (fenced + L1 index)"]
         REND["dashboard renderer (--preflight read-only | HTML)"]
         DISP["t3po dispatch (BEGIN IMMEDIATE reserve + admission gate)"]
     end
@@ -62,6 +63,7 @@ flowchart TD
     P1 --> BUS
     P2 --> BUS
     BUS -- "passive (0 tokens)" --> SNAP
+    LOG -- "L1 index (0 tokens)" --> SNAP
     BUS -- "digest (0 tokens)" --> REND
     DESK --> REND
     BUS -- "now" --> DISP
@@ -69,6 +71,7 @@ flowchart TD
     G1 -- "admitted" --> WH
     WH --> BOTS
     BOTS -- "bus inbox / ack (--revision)" --> BUS
+    BOTS -- "t3po log (read-only FTS5/SQL)" --> LOG
 ```
 
 ### Why `t3po` stays quiet and safe

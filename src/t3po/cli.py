@@ -711,6 +711,11 @@ def main(argv: list[str] | None = None) -> int:
                 return 0 if drift["driftCount"] == 0 else botd.DRIFT_EXIT
 
             if a.botd_cmd == "snapshot":
+                cfg = load_config(root)
+                rslug = cfg_router_slug(cfg)
+                cwd_bot = memlog.detect_cwd_bot(root, cfg)
+                if cwd_bot is not None and cwd_bot != rslug and cwd_bot != a.bot.strip().lower():
+                    raise memlog.MemlogError(f"worker folder {cwd_bot!r} cannot snapshot bot {a.bot!r}")
                 res = botd.write_snapshot(root, a.bot, hook_output=a.hook_output, sync_memlog=not a.no_sync, t3_db=t3_db)
                 if a.hook_output:
                     _print_json(res["hookJson"])
@@ -721,6 +726,11 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
 
             if a.botd_cmd == "snapshot-all":
+                cfg = load_config(root)
+                rslug = cfg_router_slug(cfg)
+                cwd_bot = memlog.detect_cwd_bot(root, cfg)
+                if cwd_bot is not None and cwd_bot != rslug:
+                    raise memlog.MemlogError(f"worker folder {cwd_bot!r} cannot run snapshot-all")
                 res = botd.snapshot_all_bots(root, t3_db=t3_db)
                 if a.json:
                     _print_json(res)

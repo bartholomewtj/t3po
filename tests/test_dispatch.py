@@ -9,7 +9,6 @@ from pathlib import Path
 
 from _helpers import create_fixture_t3_db
 from t3po import bus, dispatch, platform_ops, scaffold
-from t3po.config import load_config, save_config
 from t3po.core import fmt_iso
 
 UTC = dt.timezone.utc

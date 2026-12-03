@@ -13,6 +13,7 @@ import json
 import re
 import secrets
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -41,7 +42,6 @@ HANDOFF_RUN_SLACK_S = 120
 PASSIVE_MAX_ITEMS = 5
 PASSIVE_MAX_BYTES = 1024
 
-TASK_FIELDS = ("status", "title", "schedule", "scheduledTaskId", "thread")
 TASK_STATUSES = {"active", "paused", "retired"}
 _HDR_RE = re.compile(r"^-\s+\*\*([A-Za-z]+):\*\*\s*(.*?)\s*$")
 DAY_NUM = {"sun": 0, "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6}
@@ -784,7 +784,13 @@ def _sync_memlog_best_effort(root: Path, slug: str, *, t3_db: Path | None = None
 def _memlog_l1_lines(root: Path, slug: str) -> list[str]:
     try:
         from . import memlog as _memlog
-        return _memlog.format_l1_index(root, slug, cli_prefix="t3po log")
+        launcher = root / "bin" / "t3po.py"
+        if launcher.is_file():
+            py_cmd = "python" if sys.platform == "win32" else "python3"
+            cli_prefix = f'{py_cmd} -I "{launcher}" log'
+        else:
+            cli_prefix = "t3po log"
+        return _memlog.format_l1_index(root, slug, cli_prefix=cli_prefix)
     except Exception:  # noqa: BLE001
         return []
 

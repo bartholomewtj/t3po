@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import contextlib
-import datetime as dt
 import difflib
 import getpass
 import json
@@ -560,6 +559,13 @@ _Workspace config: `config.json`. Rules: `shared/FRAMEWORK.md`. Policy: `POLICY.
 - Ping-pong replies (`reply` to `reply`) and chains deeper than 6 exit `3` unless `--chain-reason` is passed.
 - Never place secret values or webhook URLs in bus messages, logs, memory, or chat.
 - Emergency kill switch: create `{rslug}/state/dispatch.disabled` to pause all webhook wakes without dropping messages.
+
+## Event log (L2 — `<bot>/state/events.sqlite`)
+- Keep `memory.md` (<=4 KB) and `state/journal.md` (<=40 lines) lean; query your bot's isolated SQLite+FTS5 event log on demand:
+  - `{cli} log describe --bot <your-slug>`
+  - `{cli} log search "<terms>" --bot <your-slug>`
+  - `{cli} log read --bot <your-slug> (--run <run_id> | --recent 10)`
+  - `{cli} log query "<SELECT ...>" --bot <your-slug>` (strictly read-only SQLite authorizer; output is fenced as untrusted data)
 """
 
 
@@ -737,7 +743,7 @@ One job: route work between {owner} and worker bots, relay urgent/decision items
 - Working: `state/journal-auto.md`, `state/journal.md`, `memory.md`, `../shared/pending-decisions.md`
 - Per wake: `state/desk/<bot>.md` for the sending bot **before** handling its message
 - Bus inbox: `{cli} bus inbox --bot {rslug}`
-- Only when needed: `refresh.md` (thread replacement), `rare.md` (shadow flips, adding bots), `../shared/decisions-log.md`
+- Only when needed: `refresh.md` (thread replacement), `rare.md` (shadow flips, adding bots), `../shared/decisions-log.md`, or `{cli} log search|query --bot {rslug}` (L2 fleet event log)
 
 ## Process
 1. Drain `bus inbox --bot {rslug}`: follow any `TRUSTED_RECIPE=<ID>` (`tasks/<ID>.md`), otherwise read the sender's desk file, update it, and ack with `--revision`.
@@ -1174,7 +1180,7 @@ def sync_workspace(root: Path | str, *, dry_run: bool = False) -> dict[str, Any]
             if dry_run:
                 changes.append(f"WOULD create: {slug}/state/journal-auto.md")
             else:
-                botd.write_snapshot(r, slug)
+                botd.write_snapshot(r, slug, sync_memlog=False)
                 changes.append(f"create: {slug}/state/journal-auto.md")
 
     return {"root": str(r), "dryRun": dry_run, "counts": counts, "changes": changes}
@@ -1254,7 +1260,7 @@ def init_workspace(
     )
     write_atomic(
         r / "shared" / "decisions-log.md",
-        "# Decisions Log\n\n_Resolved decisions moved here by the router with timestamp and exact owner answer._\n",
+        "# Decisions Log\n\n_Resolved decisions moved here by the router with timestamp and exact owner answer._\n\n| Decision | Answer | When |\n|---|---|---|\n",
     )
     write_atomic(
         r / "shared" / "facts.md",
@@ -1480,22 +1486,6 @@ def _update_bot_mode_doc(bot_dir: Path, *, blueprint: str, slug: str, owner: str
         new_txt = re.sub(r"(?m)^(-\s+\*\*Mode:\*\*\s*).*$", lambda m: f"{m.group(1)}{mode_line}", txt)
         if new_txt != txt:
             write_atomic(ins_p, new_txt)
-    # Also clean legacy CONTEXT.md files that may still embed an old hardcoded shadow banner.
-    ctx_p = bot_dir / "CONTEXT.md"
-    if ctx_p.is_file():
-        txt = read_text(ctx_p)
-        new_txt = re.sub(
-            r"(?m)^(2\.\s+Apply triage rules )\(\`instructions\.md\`\)\.\s+[^\n]+$",
-            r"\1and active mode (shadow vs live) from `instructions.md`.",
-            txt,
-        )
-        new_txt = re.sub(
-            r"(?m)^(2\.\s+Execute the scoped job )in `instructions\.md` \([^\n]+\)\.$",
-            r"\1and active mode (shadow vs live) in `instructions.md`.",
-            new_txt,
-        )
-        if new_txt != txt:
-            write_atomic(ctx_p, new_txt)
 
 
 def _update_emails_activation_docs(
@@ -1564,6 +1554,12 @@ def wire_bot(
             if s == rslug:
                 cfg["router"]["project_id"] = project_id
         if thread_id is not None:
+            old_tid = str(entry.get("thread_id") or "").strip()
+            if old_tid and old_tid != thread_id:
+                prev_tids = list(entry.get("previous_thread_ids") or [])
+                if old_tid not in prev_tids:
+                    prev_tids.append(old_tid)
+                entry["previous_thread_ids"] = prev_tids
             entry["thread_id"] = thread_id
             if s == rslug:
                 cfg["router"]["thread_id"] = thread_id

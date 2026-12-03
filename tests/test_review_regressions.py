@@ -1,4 +1,4 @@
-"""Regression tests covering every finding from the independent code & security review."""
+"""Cross-cutting regression tests covering CLI, scheduling, onboarding, and security invariants."""
 from __future__ import annotations
 
 import datetime as dt
@@ -242,7 +242,7 @@ class ReviewRegressionTests(unittest.TestCase):
         th = tracker.render_tracker_html("| Date | Name |\n|---|---|\n| 2026-06-01 | A |\n| 2026-05-15 | B |\n")
         self.assertIn("numRe.test(av)", th)
 
-    def test_r2_ack_releases_reservation_and_t3_only_followup_succeeds(self) -> None:
+    def test_ack_releases_reservation_and_t3_only_followup_succeeds(self) -> None:
         scaffold.init_workspace(
             self.root, owner_name="Alex", timezone="UTC", scheduler_mode="t3-only",
             secrets_dir=self.secrets, t3_db_path=str(self.t3_db),
@@ -271,7 +271,7 @@ class ReviewRegressionTests(unittest.TestCase):
         )
         self.assertEqual(len(r2["sent"]), 1)
 
-    def test_r2_digest_cadence_single_slot_and_slot_path_traversal_blocked(self) -> None:
+    def test_digest_cadence_single_slot_and_slot_path_traversal_blocked(self) -> None:
         scaffold.init_workspace(
             self.root, owner_name="Alex", timezone="UTC", digest_slots=[{"id": "DG-1", "time": "08:30", "title": "Morning"}],
             t3_db_path=str(self.t3_db),
@@ -292,7 +292,7 @@ class ReviewRegressionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             dispatch.digest_gate("../escaped", root=self.root, t3_db=self.t3_db)
 
-    def test_r2_current_run_resolved_needs_owner_settles_and_health_gate_skips_self(self) -> None:
+    def test_current_run_resolved_needs_owner_settles_and_health_gate_skips_self(self) -> None:
         scaffold.init_workspace(self.root, owner_name="Alex", timezone="UTC", t3_db_path=str(self.t3_db))
         scaffold.add_bot(self.root, slug="emails", name="Emails", blueprint="emails")
         scaffold.wire_bot(self.root, slug="router", thread_id="th-r")
@@ -321,7 +321,7 @@ class ReviewRegressionTests(unittest.TestCase):
         hg = dispatch.health_gate(dry_run=True, now=t_mon, root=self.root, t3_db=self.t3_db)
         self.assertFalse(any("probe/scheduler" in r for r in hg["reasons"]))
 
-    def test_r2_py310_7digit_iso_scheduler_parsers_spaced_gfm_custom_mcp_and_uninit_guard(self) -> None:
+    def test_py310_7digit_iso_scheduler_parsers_spaced_gfm_custom_mcp_and_uninit_guard(self) -> None:
         from t3po.core import parse_iso
 
         # Python 3.10 compatibility: 7 fractional digits (.ToString('o')) parse cleanly
@@ -377,7 +377,7 @@ class ReviewRegressionTests(unittest.TestCase):
             scaffold.sync_workspace(missing)
         self.assertFalse(missing.exists())
 
-    def test_r3_cold_start_onboarding_fixes(self) -> None:
+    def test_cold_start_onboarding_invariants(self) -> None:
         from unittest import mock
         from t3po import cli as t3po_cli
         from t3po.config import default_config, timezone_warning
@@ -455,7 +455,7 @@ class ReviewRegressionTests(unittest.TestCase):
         ps = scheduler.render_windows_ps(self.root, load_config(self.root), action="install")
         self.assertIn("$env:USERDOMAIN", ps)
 
-    def test_r4_cold_start_r2_audit_fixes(self) -> None:
+    def test_workspace_detection_shadow_flip_and_mcp_switching(self) -> None:
         from t3po.config import find_workspace_root, is_t3po_workspace
 
         # 1. Unrelated app config.json in cwd/ancestor must NOT be misdetected as a t3po workspace

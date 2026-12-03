@@ -21,8 +21,6 @@ from .core import BOT_SLUG_RE, normalize_hhmm, read_text, write_atomic
 
 CONFIG_FILENAME = "config.json"
 DEFAULT_WORKSPACE_DIRNAME = "t3po-bots"
-DEFAULT_SECRETS_SUBDIR = ".t3po/secrets"
-DEFAULT_ENGINE_SUBDIR = ".t3po/engine"
 
 DEFAULT_HARD_LIMITS: list[str] = [
     "No automatic pull requests. Suggested PRs go to the router for review.",

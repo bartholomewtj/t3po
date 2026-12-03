@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from _helpers import REPO_ROOT  # noqa: F401
+import _helpers  # noqa: F401  # adds src/ to sys.path
 from t3po import bus, scaffold
 from t3po.core import fmt_utc
 

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import os
 import random
 import secrets
 import sqlite3
@@ -43,7 +42,6 @@ KIND_RANK = {"settled": 0, "fyi": 1, "reply": 2, "task": 3, "alert": 4, "gate": 
 VALID_KINDS = ("task", "reply", "alert", "fyi", "gate", "settled")
 VALID_WAKES = ("now", "digest", "passive")
 VALID_PRIORITIES = ("urgent", "normal", "low")
-VALID_STATUSES = ("pending", "woken", "acked", "blocked", "dead")
 
 SCHEMA_STMTS: tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS messages (
@@ -127,8 +125,6 @@ SCHEMA_STMTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_wake_bot_time ON wake_log (bot, triggered_at)",
 )
 
-SCHEMA_SQL = ";\n".join(SCHEMA_STMTS) + ";\n"
-
 MESSAGES_FTS_STMTS: tuple[str, ...] = (
     """CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
         subject,
@@ -190,7 +186,7 @@ def connect(path: Path | str, *, readonly: bool = False) -> sqlite3.Connection |
                         for stmt in SCHEMA_STMTS:
                             conn.execute(stmt)
                         opts = {r[0].upper() for r in conn.execute("PRAGMA compile_options").fetchall()}
-                        if any("FTS5" in o for o in opts):
+                        if any(o == "ENABLE_FTS5" or o.startswith("ENABLE_FTS5=") for o in opts):
                             had_fts = conn.execute(
                                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages_fts'"
                             ).fetchone() is not None
@@ -210,7 +206,8 @@ def connect(path: Path | str, *, readonly: bool = False) -> sqlite3.Connection |
             return conn
         except sqlite3.OperationalError as e:
             conn.close()
-            if "locked" in str(e).lower() and attempt < 7:
+            low = str(e).lower()
+            if ("locked" in low or "busy" in low) and attempt < 7:
                 last_err = e
                 time.sleep(0.02 + random.uniform(0.01, 0.06) * (attempt + 1))
                 continue

@@ -23,6 +23,7 @@ from .config import load_config, now_local, resolve_t3_db_path, router_slug as c
 from .core import (
     BOT_SLUG_RE,
     NON_BOT_DIRS,
+    _SEP_CELL_RE,
     open_sqlite_ro,
     parse_iso,
     parse_registry,
@@ -62,13 +63,13 @@ _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"(?<![A-Za-z0-9_-])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"), "[REDACTED:aws-key]"),
     (
         re.compile(
-            r"(?i)([\"']?(?:authorization)[\"']?\s*[:=]\s*[\"']?(?:bearer|basic)\s+|\bbearer\s+)[A-Za-z0-9._~+/=-]{16,}"
+            r"(?i)((?:\\?[\"'])?(?:authorization)(?:\\?[\"'])?\s*[:=]\s*(?:\\?[\"'])?(?:bearer|basic)\s+|\bbearer\s+)[A-Za-z0-9._~+/=-]{16,}"
         ),
         r"\1[REDACTED]",
     ),
     (
         re.compile(
-            r"(?i)([\"']?(?:x-auth-key|api[_-]?key|client[_-]?secret|webhook[_-]?secret|access[_-]?token|refresh[_-]?token)[\"']?\s*[:=]\s*[\"']?)[A-Za-z0-9._~+/=-]{16,}"
+            r"(?i)((?:\\?[\"'])?(?:x-auth-key|api[_-]?key|client[_-]?secret|webhook[_-]?secret|access[_-]?token|refresh[_-]?token)(?:\\?[\"'])?\s*[:=]\s*(?:\\?[\"'])?)[A-Za-z0-9._~+/=-]{16,}"
         ),
         r"\1[REDACTED]",
     ),
@@ -248,7 +249,7 @@ def _resolve_yearless_date(mon: int, day: int, hh: int, mm: int, ref_dt: dt.date
 def _supports_fts5(conn: sqlite3.Connection) -> bool:
     try:
         opts = {r[0].upper() for r in conn.execute("PRAGMA compile_options").fetchall()}
-        return any("FTS5" in o for o in opts)
+        return any(o == "ENABLE_FTS5" or o.startswith("ENABLE_FTS5=") for o in opts)
     except sqlite3.Error:
         return False
 
@@ -290,7 +291,8 @@ def connect_events(path: Path, *, readonly: bool = False) -> sqlite3.Connection 
             return conn
         except sqlite3.OperationalError as e:
             conn.close()
-            if "locked" in str(e).lower() and attempt < 7:
+            low = str(e).lower()
+            if ("locked" in low or "busy" in low) and attempt < 7:
                 last_err = e
                 time.sleep(0.02 + random.uniform(0.01, 0.06) * (attempt + 1))
                 continue
@@ -659,6 +661,54 @@ def _stage_t3_history(
                     ORDER BY ordinal ASC""",
                 rparams,
             ).fetchall()
+
+            # When message watermark moved past a re-fetched run's initial user/assistant messages
+            # (e.g. long >2m run or router fleet sync), load that run's messages so trigger & summary stay exact.
+            if msg_wm and rrows and _table_exists(t3_conn, "orchestration_v2_projection_messages"):
+                missing_rids = [
+                    r["run_id"]
+                    for r in rrows
+                    if r["run_id"] and (r["run_id"] not in run_user_msgs or r["run_id"] not in run_asst_tail)
+                ]
+                if missing_rids:
+                    mcols2 = {c[1] for c in t3_conn.execute("PRAGMA table_info(orchestration_v2_projection_messages)")}
+                    sel_stream2 = "COALESCE(streaming, 0)" if "streaming" in mcols2 else "0"
+                    bf_user: dict[str, list[dict[str, Any]]] = {}
+                    bf_asst: dict[str, str] = {}
+                    for i in range(0, len(missing_rids), 400):
+                        chunk = missing_rids[i : i + 400]
+                        rph = ",".join("?" * len(chunk))
+                        bf_rows = t3_conn.execute(
+                            f"""SELECT run_id, role, payload_json
+                                FROM orchestration_v2_projection_messages
+                                WHERE thread_id IN ({ph}) AND {sel_stream2} = 0 AND run_id IN ({rph})
+                                ORDER BY created_at ASC""",
+                            [*tids, *chunk],
+                        ).fetchall()
+                        for br in bf_rows:
+                            try:
+                                bp = json.loads(br["payload_json"]) if br["payload_json"] else {}
+                            except ValueError:
+                                bp = {}
+                            if not isinstance(bp, dict):
+                                bp = {}
+                            btxt = _extract_text_from_payload(bp)
+                            if not btxt:
+                                continue
+                            brole = str(br["role"] or "assistant").lower()
+                            if brole == "user":
+                                bf_user.setdefault(br["run_id"], []).append({
+                                    "createdBy": str(bp.get("createdBy") or "").lower(),
+                                    "creationSource": str(bp.get("creationSource") or "").lower(),
+                                    "text": btxt,
+                                })
+                            else:
+                                bf_asst[br["run_id"]] = btxt
+                    for rid_bf, ulist in bf_user.items():
+                        run_user_msgs[rid_bf] = ulist
+                    for rid_bf, atxt in bf_asst.items():
+                        run_asst_tail[rid_bf] = atxt
+
             for r in rrows:
                 rid = r["run_id"]
                 if not rid:
@@ -840,6 +890,59 @@ def _stage_t3_history(
     return staged_events, staged_runs, new_meta
 
 
+def _bus_row_to_event(
+    d: dict[str, Any],
+    *,
+    target: str,
+    is_router: bool,
+    archived: bool = False,
+) -> tuple:
+    fb = str(d.get("from_bot") or "").lower()
+    tb = str(d.get("to_bot") or "").lower()
+    kind = str(d.get("kind") or "fyi")
+    prio = str(d.get("priority") or "normal")
+    title = _clip_line(
+        f"[{fb} -> {tb} | {kind}/{prio}] {d.get('subject') or d['id']}",
+        180,
+    )
+    parts: list[str] = []
+    if d.get("headline"):
+        parts.append(f"Headline: {d['headline']}")
+    if d.get("owner_approval"):
+        parts.append(f"Approval: {d['owner_approval']}")
+    if d.get("body"):
+        parts.append(str(d["body"]))
+    if d.get("ack_reason"):
+        parts.append(f"Ack reason: {d['ack_reason']}")
+    meta_obj: dict[str, Any] = {
+        "id": d["id"],
+        "from": fb,
+        "to": tb,
+        "wake_class": d.get("wake_class"),
+        "status": d.get("status"),
+        "revision": d.get("revision"),
+        "reply_to": d.get("reply_to"),
+        "needs_owner": bool(d.get("needs_owner")),
+        "owner_view": bool(d.get("owner_view")),
+        "digest_slot": d.get("digest_slot"),
+    }
+    if archived:
+        meta_obj["archived"] = True
+    return (
+        f"bus:{d['id']}",
+        target if not is_router else tb,
+        "bus",
+        f"bus_{kind}",
+        normalize_iso_utc(d.get("created_at")),
+        None,
+        None,
+        fb,
+        title,
+        clip_body("\n".join(parts), MAX_VERBATIM_CHARS),
+        json.dumps(meta_obj, ensure_ascii=False, sort_keys=True),
+    )
+
+
 def _stage_bus_and_probes(
     root: Path,
     target_bot: str,
@@ -856,10 +959,10 @@ def _stage_bus_and_probes(
         wal = Path(str(bus_db) + "-wal")
         bus_sig = f"{_file_sig(bus_db)}|{_file_sig(wal)}"
         if meta.get("bus_db_sig") != bus_sig:
-            new_meta["bus_db_sig"] = bus_sig
             bconn = open_sqlite_ro(bus_db, timeout=5.0, allow_query_only_rw=True)
             if bconn is not None:
                 try:
+                    new_meta["bus_db_sig"] = bus_sig
                     if _table_exists(bconn, "messages"):
                         if is_router:
                             mrows = bconn.execute("SELECT * FROM messages ORDER BY created_at ASC").fetchall()
@@ -869,44 +972,7 @@ def _stage_bus_and_probes(
                                 (target, target),
                             ).fetchall()
                         for r in mrows:
-                            d = dict(r)
-                            title = _clip_line(
-                                f"[{d['from_bot']} -> {d['to_bot']} | {d['kind']}/{d['priority']}] {d.get('subject') or d['id']}",
-                                180,
-                            )
-                            parts = []
-                            if d.get("headline"):
-                                parts.append(f"Headline: {d['headline']}")
-                            if d.get("owner_approval"):
-                                parts.append(f"Approval: {d['owner_approval']}")
-                            if d.get("body"):
-                                parts.append(d["body"])
-                            if d.get("ack_reason"):
-                                parts.append(f"Ack reason: {d['ack_reason']}")
-                            staged.append((
-                                f"bus:{d['id']}",
-                                target if not is_router else str(d["to_bot"]).lower(),
-                                "bus",
-                                f"bus_{d['kind']}",
-                                normalize_iso_utc(d["created_at"]),
-                                None,
-                                None,
-                                str(d["from_bot"]),
-                                title,
-                                clip_body("\n".join(parts), MAX_VERBATIM_CHARS),
-                                json.dumps({
-                                    "id": d["id"],
-                                    "from": d["from_bot"],
-                                    "to": d["to_bot"],
-                                    "wake_class": d["wake_class"],
-                                    "status": d["status"],
-                                    "revision": d["revision"],
-                                    "reply_to": d.get("reply_to"),
-                                    "needs_owner": bool(d.get("needs_owner")),
-                                    "owner_view": bool(d.get("owner_view")),
-                                    "digest_slot": d.get("digest_slot"),
-                                }, ensure_ascii=False, sort_keys=True),
-                            ))
+                            staged.append(_bus_row_to_event(dict(r), target=target, is_router=is_router, archived=False))
 
                     if _table_exists(bconn, "probe_runs"):
                         last_pr_id = int(meta.get("probe_run_last_id") or 0)
@@ -970,23 +1036,7 @@ def _stage_bus_and_probes(
                 tb = str(d.get("to_bot") or "").lower()
                 if not is_router and fb != target and tb != target:
                     continue
-                title = _clip_line(
-                    f"[{fb} -> {tb} | {d.get('kind', '?')}/{d.get('priority', 'normal')}] {d.get('subject') or d['id']}",
-                    180,
-                )
-                staged.append((
-                    f"bus:{d['id']}",
-                    target if not is_router else tb,
-                    "bus",
-                    f"bus_{d.get('kind', 'fyi')}",
-                    normalize_iso_utc(d.get("created_at")),
-                    None,
-                    None,
-                    fb,
-                    title,
-                    clip_body(str(d.get("body") or d.get("headline") or ""), MAX_VERBATIM_CHARS),
-                    json.dumps({"id": d["id"], "from": fb, "to": tb, "archived": True, "status": d.get("status")}, ensure_ascii=False, sort_keys=True),
-                ))
+                staged.append(_bus_row_to_event(d, target=target, is_router=is_router, archived=True))
 
     return staged, new_meta
 
@@ -1082,10 +1132,14 @@ def _stage_notes_and_decisions(
             if meta.get(f"fsig:{rel}") != sig:
                 new_meta[f"fsig:{rel}"] = sig
                 for line in read_text(dlog).splitlines():
-                    if not line.startswith("| ") or line.startswith("| Decision ") or line.startswith("|---"):
+                    if not line.startswith("| "):
                         continue
                     cells = [c.strip() for c in line.strip().strip("|").split("|")]
                     if len(cells) < 3:
+                        continue
+                    if all(not c or _SEP_CELL_RE.match(c) for c in cells):
+                        continue
+                    if cells[0].lower() == "decision" and cells[1].lower() == "answer":
                         continue
                     dec, ans, when = cells[0], cells[1], cells[2]
                     digest = hashlib.sha1(f"{dec}|{ans}|{when}".encode("utf-8")).hexdigest()[:16]
@@ -1196,8 +1250,15 @@ def _commit_staged(
                 existing_runs[r["run_id"]] = (r["status"], r["completed_at"], r["trigger"], r["summary"])
         for rid, row in run_by_id.items():
             prev = existing_runs.get(rid)
-            if prev is None or prev != (row[4], row[7], row[8], row[9]):
+            if prev is None:
                 to_upsert_runs.append(row)
+                continue
+            eff_trig = row[8] if row[8] != "unknown" else prev[2]
+            new_sum_bare = (not row[9]) or (row[9] == str(row[4] or ""))
+            prev_sum_rich = bool(prev[3]) and (prev[3] != str(prev[0] or ""))
+            eff_sum = prev[3] if (new_sum_bare and prev_sum_rich) else row[9]
+            if prev != (row[4], row[7], eff_trig, eff_sum):
+                to_upsert_runs.append((*row[:8], eff_trig, eff_sum))
 
     if not to_insert_ev and not to_update_ev and not to_upsert_runs and not meta_updates:
         return counts
@@ -1235,8 +1296,12 @@ def _commit_staged(
                    ON CONFLICT(run_id) DO UPDATE SET
                        status = excluded.status,
                        completed_at = excluded.completed_at,
-                       trigger = excluded.trigger,
-                       summary = excluded.summary""",
+                       trigger = CASE WHEN excluded.trigger != 'unknown' THEN excluded.trigger ELSE runs.trigger END,
+                       summary = CASE
+                           WHEN excluded.summary != '' AND excluded.summary != COALESCE(excluded.status, '') THEN excluded.summary
+                           WHEN runs.summary != '' AND runs.summary != COALESCE(runs.status, '') THEN runs.summary
+                           ELSE excluded.summary
+                       END""",
                 to_upsert_runs,
             )
             counts["runs"] += len(to_upsert_runs)
@@ -1331,7 +1396,7 @@ def sync_all(root: Path | str, *, t3_db: Path | None = None, now: dt.datetime | 
 def _ro_authorizer(action: int, arg1: Any, arg2: Any, dbname: Any, source: Any) -> int:
     if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ):
         return sqlite3.SQLITE_OK
-    if hasattr(sqlite3, "SQLITE_RECURSIVE") and action == sqlite3.SQLITE_RECURSIVE:
+    if action == getattr(sqlite3, "SQLITE_RECURSIVE", 33):
         return sqlite3.SQLITE_OK
     if action == sqlite3.SQLITE_PRAGMA and str(arg1 or "").lower() == "data_version" and arg2 is None:
         return sqlite3.SQLITE_OK
@@ -1346,8 +1411,10 @@ def _ro_authorizer(action: int, arg1: Any, arg2: Any, dbname: Any, source: Any) 
 def _open_events_ro(root: Path, bot_slug: str) -> sqlite3.Connection:
     dbp = events_db_path(root, bot_slug)
     if not dbp.is_file():
+        launcher = root / "bin" / "t3po.py"
+        hint = f'python -I "{launcher}" log sync --bot {bot_slug}' if launcher.is_file() else f"t3po log sync --bot {bot_slug}"
         raise MemlogError(
-            f"no event log yet for bot {bot_slug!r} ({dbp}); run `t3po log sync --bot {bot_slug}` first"
+            f"no event log yet for bot {bot_slug!r} ({dbp}); run `{hint}` first"
         )
     conn = connect_events(dbp, readonly=True)
     if conn is None:
@@ -1447,7 +1514,7 @@ def search_events(
             sql_fts = f"""
                 SELECT e.seq, e.event_key, e.bot, e.source, e.event_type, e.occurred_at,
                        e.run_id, e.actor, e.title,
-                       snippet(events_fts, 1, '[', ']', ' … ', 28) AS snippet,
+                       snippet(events_fts, -1, '[', ']', ' … ', 28) AS snippet,
                        bm25(events_fts) AS rank
                 FROM events_fts
                 JOIN events e ON e.seq = events_fts.rowid
@@ -1607,7 +1674,7 @@ def query_events(
         conn.set_progress_handler(_guard, 10_000)
         try:
             cur = conn.execute(raw)
-        except sqlite3.DatabaseError as e:
+        except (sqlite3.Error, sqlite3.Warning) as e:
             msg = str(e)
             low = msg.lower()
             if any(k in low for k in ("not authorized", "authorization denied", "readonly", "one statement")):

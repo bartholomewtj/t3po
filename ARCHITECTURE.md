@@ -16,7 +16,7 @@ Upgrading the engine is simply `git pull` in the engine repo followed by `python
 
 ## 2. SQLite Bus Schema (`shared/bus.sqlite`)
 
-SQLite runs in **WAL mode** (`busy_timeout=5000`, `synchronous=NORMAL`, `foreign_keys=ON`) with four tables:
+SQLite runs in **WAL mode** (`busy_timeout=5000`, `synchronous=NORMAL`, `foreign_keys=ON`) with five tables plus an FTS5 index:
 
 1. **`messages`** — durable queue replacing file-per-message inboxes:
    - Wake classes:

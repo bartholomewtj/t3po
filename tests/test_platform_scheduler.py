@@ -6,7 +6,7 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from _helpers import REPO_ROOT  # noqa: F401
+import _helpers  # noqa: F401  # adds src/ to sys.path
 from t3po import platform_ops, scaffold, scheduler
 from t3po.config import load_config
 

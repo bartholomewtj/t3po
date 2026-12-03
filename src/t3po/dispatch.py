@@ -414,6 +414,7 @@ def dispatch_once(
                     continue
 
                 active_threads = t3_live["activeThreads"]
+                active_wf_slots = t3_live.get("activeWorkflowSlots") or set()
                 pending_wh_slots = t3_live["pendingWebhookSlots"]
                 recent_owner_bots = t3_live["recentOwnerBots"]
                 mem = mem_reader() if ram_gate_enabled else {"commit_frac": 0.0, "free_gb": 999.0, "total_gb": 999.0}
@@ -457,7 +458,10 @@ def dispatch_once(
                     deferred.append({"bot": bot, "outcome": "deferred_busy", "detail": "recent owner chat"})
                     continue
 
-                busy_slots = set(active_threads) | set(pending_wh_slots)
+                # Count background automation slots: active registered bot threads + running durable workflows
+                # (deduplicated against bot threads they drive; excluding waiting/paused workflows & interactive chats)
+                # + pending webhooks + unexpired reservations.
+                busy_slots = set(active_threads) | set(active_wf_slots) | set(pending_wh_slots)
                 for rb in reserved_bots:
                     busy_slots.add(folder_to_tid.get(rb) or f"bot:{rb}")
                 total_busy = len(busy_slots)
@@ -1044,6 +1048,9 @@ def health_gate(
         reasons.append(f"tasks-drift ({drift_cnt} issue(s))")
     if data.get("failedTasks"):
         reasons.append(f"{len(data['failedTasks'])} failed T3 task(s)")
+    paused_wf = (data.get("workflows") or {}).get("paused") or []
+    if paused_wf:
+        reasons.append(f"{len(paused_wf)} paused durable workflow(s)")
     if data.get("staleInboxes"):
         reasons.append(f"{len(data['staleInboxes'])} stale bus inbox item(s)")
     if dead_count:

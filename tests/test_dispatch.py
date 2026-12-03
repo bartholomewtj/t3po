@@ -272,6 +272,91 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(hg2["passiveNotified"], ["emails"])
         self.assertTrue(any("T3 updated (1.2.0 -> 1.3.0)" in r for r in hg2["reasons"]))
 
+    def test_workflow_aware_concurrency_interactive_exclusion_and_paused_health_gate(self) -> None:
+        t = dt.datetime(2026, 6, 1, 10, 0, tzinfo=UTC)
+        # 1. Interactive non-bot thread running + waiting/paused workflows MUST NOT starve bot wakes (cap=2)
+        create_fixture_t3_db(
+            self.t3_db,
+            threads=[
+                {"thread_id": "th-router", "project_id": "proj-r", "title": "t3po"},
+                {"thread_id": "th-emails", "project_id": "proj-e", "title": "Emails"},
+                {"thread_id": "th-owner-coding", "project_id": "proj-dev", "title": "Interactive Coding"},
+            ],
+            runs=[
+                {"run_id": "r1", "thread_id": "th-router", "status": "completed", "completed_at": "2026-06-01T09:00:00Z"},
+                {"run_id": "r2", "thread_id": "th-emails", "status": "completed", "completed_at": "2026-06-01T09:00:00Z"},
+                {"run_id": "r3", "thread_id": "th-owner-coding", "status": "running", "completed_at": None},
+            ],
+            workflow_runs=[
+                {"run_id": "wf-wait", "workflow": "cleanup", "status": "waiting", "detail": "Waiting for approval"},
+                {"run_id": "wf-paused", "workflow": "nightly-sync", "status": "paused", "detail": "Step failed: timeout"},
+            ],
+        )
+        bus.send_message(
+            from_bot="router", to_bot="emails", slug="bg1", kind="task", wake="now",
+            not_before=fmt_iso(t), now=t, root=self.root,
+        )
+        sent_bots: list[str] = []
+        r_ok = dispatch.dispatch_once(
+            now=t, root=self.root, t3_db=self.t3_db, sdir=self.secrets,
+            mem_fn=GOOD_MEM, t3_alive_fn=lambda: True,
+            post_fn=lambda u, p: (sent_bots.append(p["bot"]), ("ok", "200"))[1],
+        )
+        self.assertEqual(sent_bots, ["emails"])
+        self.assertEqual(r_ok["deferred"], [])
+
+        # 2. Active bot thread + 1 running workflow driving that SAME bot thread deduplicate to 1 slot (< cap=2);
+        # adding a 2nd independent running workflow hits cap=2 -> routine worker wake deferred, needs_owner bypasses!
+        create_fixture_t3_db(
+            self.t3_db,
+            threads=[
+                {"thread_id": "th-router", "project_id": "proj-r", "title": "t3po"},
+                {"thread_id": "th-emails", "project_id": "proj-e", "title": "Emails"},
+            ],
+            runs=[
+                {"run_id": "r1", "thread_id": "th-router", "status": "completed", "completed_at": "2026-06-01T09:00:00Z"},
+                {"run_id": "r2", "thread_id": "th-emails", "status": "running", "completed_at": None},
+            ],
+            workflow_runs=[
+                {"run_id": "wf-shared", "workflow": "mail-step", "status": "running"},
+                {"run_id": "wf-other", "workflow": "site-probe", "status": "running"},
+            ],
+            workflow_steps=[
+                {"run_id": "wf-shared", "name": "triage", "status": "running", "thread_id": "th-emails"},
+            ],
+        )
+        # Clear previous reservation and queue a routine wake to router (slots: th-emails [deduped with wf-shared] + wf-other = 2 >= cap=2)
+        bus.ack_message(msg_id=bus.inbox_messages("emails", root=self.root)[0]["id"], revision=1, bot="emails", now=t, root=self.root)
+        bus.send_message(
+            from_bot="emails", to_bot="router", slug="routine-cap", kind="task", wake="now",
+            not_before=fmt_iso(t), now=t, root=self.root,
+        )
+        r_cap = dispatch.dispatch_once(
+            now=t, root=self.root, t3_db=self.t3_db, sdir=self.secrets,
+            mem_fn=GOOD_MEM, t3_alive_fn=lambda: True,
+            post_fn=lambda u, p: ("ok", "200"),
+        )
+        self.assertEqual(r_cap["sent"], [])
+        self.assertTrue(any(d["outcome"] == "deferred_busy" and "busy=2 >= cap=2" in d["detail"] for d in r_cap["deferred"]))
+
+        # 3. Health-gate alerts on paused durable workflows
+        create_fixture_t3_db(
+            self.t3_db,
+            threads=[
+                {"thread_id": "th-router", "project_id": "proj-r", "title": "t3po"},
+                {"thread_id": "th-emails", "project_id": "proj-e", "title": "Emails"},
+            ],
+            runs=[
+                {"run_id": "r1", "thread_id": "th-router", "status": "completed", "completed_at": "2026-06-01T09:00:00Z"},
+                {"run_id": "r2", "thread_id": "th-emails", "status": "completed", "completed_at": "2026-06-01T09:00:00Z"},
+            ],
+            workflow_runs=[
+                {"run_id": "wf-paused", "workflow": "nightly-sync", "status": "paused", "detail": "Step failed: timeout"},
+            ],
+        )
+        hg = dispatch.health_gate(dry_run=True, now=t, root=self.root, t3_db=self.t3_db, t3_version_fn=lambda: "1.2.0")
+        self.assertTrue(any("1 paused durable workflow(s)" in r for r in hg["reasons"]))
+
 
 if __name__ == "__main__":
     unittest.main()

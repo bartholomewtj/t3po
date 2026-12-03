@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import __version__, botd, bus, dashboard, dispatch, memlog, platform_ops, scaffold, scheduler, tracker
+from . import __version__, botd, bus, dashboard, decisions, dispatch, memlog, platform_ops, scaffold, scheduler, tracker
 from .config import find_workspace_root, load_config, router_slug as cfg_router_slug, secrets_dir_for
 from .core import ensure_utf8_stdio, flag, normalize_hhmm
 
@@ -246,6 +246,60 @@ def build_parser() -> argparse.ArgumentParser:
     p_bst = bus_sub.add_parser("stats", parents=[common], help="Show bus queue and probe summary")
     p_bst.add_argument("--json", action="store_true")
 
+    # bus decision
+    p_bdec = bus_sub.add_parser("decision", parents=[common], help="Owner decisions: add, answer, outcome, withdraw, list, brief, view")
+    dec_sub = p_bdec.add_subparsers(dest="dec_cmd", required=True)
+
+    p_da = dec_sub.add_parser("add", parents=[common], help="Save a decision question BEFORE showing a card")
+    p_da.add_argument("--question", required=True)
+    p_da.add_argument("--option", action="append", default=[])
+    p_da.add_argument("--yes-means", required=True)
+    p_da.add_argument("--deadline", default="")
+    p_da.add_argument("--risky", action="store_true")
+    p_da.add_argument("--key", default="")
+    p_da.add_argument("--bot", default="")
+    p_da.add_argument("--thread", default="")
+    p_da.add_argument("--ref", default="")
+    p_da.add_argument("--json", action="store_true")
+
+    p_dn = dec_sub.add_parser("answer", parents=[common], help="Record the owner's exact answer")
+    p_dn.add_argument("--id", required=True)
+    g_ans = p_dn.add_mutually_exclusive_group(required=True)
+    g_ans.add_argument("--answer", default=None)
+    g_ans.add_argument("--answer-file", default=None)
+    p_dn.add_argument("--via", required=True, choices=decisions.VIAS)
+    p_dn.add_argument("--outcome", default="")
+    p_dn.add_argument("--replace", action="store_true")
+    p_dn.add_argument("--thread", default="")
+    p_dn.add_argument("--ref", default="")
+    p_dn.add_argument("--json", action="store_true")
+
+    p_do = dec_sub.add_parser("outcome", parents=[common], help="Record what was done after an answer")
+    p_do.add_argument("--id", required=True)
+    p_do.add_argument("--outcome", required=True)
+    p_do.add_argument("--json", action="store_true")
+
+    p_dw = dec_sub.add_parser("withdraw", parents=[common], help="Withdraw a question that no longer needs an answer")
+    p_dw.add_argument("--id", required=True)
+    p_dw.add_argument("--reason", required=True)
+    p_dw.add_argument("--json", action="store_true")
+
+    p_dl = dec_sub.add_parser("list", parents=[common], help="List decisions (read-only)")
+    p_dl.add_argument("--bot", default="")
+    p_dl.add_argument("--all", action="store_true")
+    p_dl.add_argument("--status", default="open", choices=(*decisions.STATUSES, "any"))
+    p_dl.add_argument("--format", default="text", choices=("text", "json", "html", "line", "count"))
+    p_dl.add_argument("--json", action="store_true")
+
+    p_db = dec_sub.add_parser("brief", parents=[common], help="Bounded decision brief before acting on a typed reply")
+    p_db.add_argument("--bot", default="")
+
+    dec_sub.add_parser("view", parents=[common], help="Rewrite shared/pending-decisions.md from bus.sqlite")
+
+    # decision-hook (fail-open Claude Code UserPromptSubmit hook)
+    p_dh = sub.add_parser("decision-hook", parents=[common], help="Fail-open UserPromptSubmit hook printing open decisions")
+    p_dh.add_argument("--bot", required=True)
+
     # botd
     p_botd = sub.add_parser("botd", parents=[common], help="Deterministic local status, drift, settle, and snapshot commands")
     botd_sub = p_botd.add_subparsers(dest="botd_cmd", required=True)
@@ -359,6 +413,16 @@ def main(argv: list[str] | None = None) -> int:
     ensure_utf8_stdio()
     ap = build_parser()
     a = ap.parse_args(argv)
+    if a.cmd == "decision-hook":
+        # Strictly fail-open: Claude Code blocks the user's message on exit code 2.
+        try:
+            root_h = find_workspace_root(a.root or None)
+            txt = decisions.run_hook(root_h, a.bot)
+            if txt:
+                print(txt)
+        except BaseException:  # noqa: BLE001
+            pass
+        return 0
     root = find_workspace_root(a.root or None)
     t3_db = Path(a.t3_db).expanduser() if a.t3_db else None
 
@@ -642,6 +706,100 @@ def main(argv: list[str] | None = None) -> int:
                     _print_json(res)
                 else:
                     print(f"Bus exists={res['exists']} | status={res['by_status']} | unsent_digest={res['unsent_digest']} | dead={res['dead']}")
+                return 0
+
+            if a.bus_cmd == "decision":
+                cfg = load_config(root)
+                if a.dec_cmd == "add":
+                    d = decisions.add_decision(
+                        root,
+                        question=a.question,
+                        options=a.option,
+                        yes_means=a.yes_means,
+                        deadline=a.deadline or None,
+                        risky=a.risky,
+                        key=a.key,
+                        bot=a.bot or None,
+                        thread=a.thread or None,
+                        ref=a.ref or None,
+                        env=True,
+                    )
+                    if a.json:
+                        _print_json(d)
+                    else:
+                        print(f"{d['did']} {'already open' if d['existing'] else 'saved'} ({d['bot']})")
+                    if d["differs"]:
+                        print(
+                            f"WARNING: {d['did']} is open with different wording, options, or deadline and was NOT changed.",
+                            file=sys.stderr,
+                        )
+                    if d["priorAnswer"]:
+                        print(
+                            f"NOTE: this question was previously answered as {d['priorAnswer']}. Check that row before asking again.",
+                            file=sys.stderr,
+                        )
+                    return 0
+                if a.dec_cmd == "answer":
+                    words = a.answer if a.answer is not None else _read_body(None, a.answer_file)
+                    d = decisions.answer_decision(
+                        root,
+                        decision_id=a.id,
+                        answer=words,
+                        via=a.via,
+                        thread=a.thread or None,
+                        ref=a.ref or None,
+                        outcome=a.outcome,
+                        replace=a.replace,
+                        env=True,
+                    )
+                    if d["alreadyAnswered"]:
+                        if a.json:
+                            _print_json(d)
+                        else:
+                            print(decisions.list_text([d], f"{d['did']} was already answered; nothing changed", cfg))
+                        return 4
+                    if a.json:
+                        _print_json(d)
+                    else:
+                        print(f"answered: {d['did']}" + ("" if d.get("outcome") else " (record outcome when done)"))
+                    return 0
+                if a.dec_cmd == "outcome":
+                    d = decisions.set_outcome(root, decision_id=a.id, outcome=a.outcome)
+                    if a.json:
+                        _print_json(d)
+                    else:
+                        print(f"outcome saved: {d['did']}")
+                    return 0
+                if a.dec_cmd == "withdraw":
+                    d = decisions.withdraw_decision(root, decision_id=a.id, reason=a.reason)
+                    if a.json:
+                        _print_json(d)
+                    else:
+                        print(("already withdrawn: " if d["alreadyWithdrawn"] else "withdrawn: ") + d["did"])
+                    return 0
+                if a.dec_cmd == "view":
+                    print(decisions.write_view(root))
+                    return 0
+                bot_slug = a.bot.strip().lower() or (bus.detect_cwd_bot(None, root, cfg=cfg) or "")
+                if a.dec_cmd == "brief":
+                    if not bot_slug:
+                        raise bus.BusError("--bot <slug> is required when running outside a bot folder")
+                    print(decisions.brief_text(root, bot_slug) or f"No open or recently answered questions for {bot_slug}.")
+                    return 0
+                if not a.all and not bot_slug:
+                    raise bus.BusError("--bot <slug> or --all is required when running outside a bot folder")
+                rows = decisions.fetch_decisions(root, bot=None if a.all else bot_slug, status=a.status) or []
+                fmt = "json" if a.json else a.format
+                if fmt == "json":
+                    _print_json(rows)
+                elif fmt == "html":
+                    print(decisions.html_list(rows, cfg, show_bot=a.all))
+                elif fmt == "line":
+                    print(decisions.line_text(rows, cfg))
+                elif fmt == "count":
+                    print(len(rows))
+                else:
+                    print(decisions.list_text(rows, f"{'All' if a.all else bot_slug} decisions ({a.status})", cfg))
                 return 0
 
         if a.cmd == "botd":

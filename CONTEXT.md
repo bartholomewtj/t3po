@@ -11,11 +11,11 @@ Public standalone multi-bot orchestration engine for T3 Code (Windows, macOS, Li
 - `t3po_cli.py` — zero-install CLI entry point (`python -I /path/to/t3po/t3po_cli.py ...`).
 - `src/t3po/` — pure Python stdlib engine:
   - `config.py`, `core.py`, `platform_ops.py` — workspace config, helpers, Win/macOS/Linux adapters.
-  - `bus.py` — WAL SQLite message bus (`now`/`digest`/`passive`, dedupe, revision-checked `ack`, loop guard, untrusted fences, append-only `probe_runs`, FTS5 `messages_fts`).
-  - `t3db.py`, `botd.py` — read-only T3 `statev2.sqlite` inspection, fail-closed `settle-candidates`, `tasks-drift`, `snapshot` (head+tail journal clipping + 0-token L1 history index).
+  - `bus.py`, `decisions.py` — WAL SQLite message bus (`now`/`digest`/`passive`, dedupe, revision-checked `ack`, loop guard, untrusted fences, append-only `probe_runs`, FTS5 `messages_fts`) plus `decisions` table (`D-<n>` tracking, CWD isolation, generated `pending-decisions.md`, fail-open `decision-hook`).
+  - `t3db.py`, `botd.py` — read-only T3 `statev2.sqlite` inspection (threads, scheduled tasks, durable workflows), fail-closed `settle-candidates`, `tasks-drift`, `snapshot` (head+tail journal clipping + open decisions + 0-token L1 history index).
   - `memlog.py` — per-bot isolated immutable event log (`<bot>/state/events.sqlite`, WAL + FTS5) with strictly read-only SQL authorizer, CWD isolation, secret scrubbing, and `t3po log` (`sync`, `describe`, `search`, `read`, `query`).
-  - `dispatch.py` — admission-gated wake dispatcher, 0-token `digest-gate` and `health-gate`.
-  - `dashboard.py`, `tracker.py` — lean digest + full compact dashboard + generic markdown-table HTML tracker.
+  - `dispatch.py` — workflow-aware admission-gated wake dispatcher, 0-token `digest-gate` and `health-gate` (including paused durable workflows).
+  - `dashboard.py`, `tracker.py` — action-first lean digest + full compact dashboard (unified Needs you & Decisions, closed-decision filtering, cross-bot todo dedupe, workflows strip) + generic markdown-table HTML tracker.
   - `scheduler.py` — Windows Task Scheduler, macOS `launchd`, Linux `systemd --user` / `cron`, and `t3-only` mode.
   - `scaffold.py`, `cli.py` — `init`, `add-bot`, `remove-bot`, `sync`, `upgrade`, `doctor`, `preflight`, `secret`.
 - `tests/` — stdlib `unittest` suite including 3-OS mocked adapters, temp-workspace e2e smoke test, and PII-leak gate.

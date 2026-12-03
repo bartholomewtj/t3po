@@ -43,7 +43,7 @@ flowchart TD
     end
 
     subgraph ControlPlane["Local Control Plane (Python Stdlib + SQLite WAL)"]
-        BUS[("shared/bus.sqlite: messages · messages_fts · wake_reservations · probe_state · probe_runs · wake_log")]
+        BUS[("shared/bus.sqlite: messages · decisions · messages_fts · wake_reservations · probe_state · probe_runs · wake_log")]
         LOG[("<bot>/state/events.sqlite: isolated L2 log + FTS5")]
         DESK["router/state/desk/<bot>.md (router-owned)"]
         SNAP["botd snapshot -> state/journal-auto.md (fenced + L1 index)"]
@@ -76,7 +76,8 @@ flowchart TD
 
 ### Why `t3po` stays quiet and safe
 - **Zero-token routine traffic:** Routine updates (`--wake digest`) and shared-rule updates (`--wake passive`) sit in `bus.sqlite` at **0 LLM tokens**. Digests and daily health checks preflight locally and only wake `t3po` when there is real content or an issue.
-- **Admission-gated wakes:** Prevents wake storms, offline webhook replay bursts, and RAM exhaustion by checking T3 liveness, active T3 runs across *all* threads, system memory, quiet hours, recent interactive chat, and per-bot hourly circuit breakers before POSTing an **opaque, slug-free** webhook payload.
+- **Admission-gated wakes:** Prevents wake storms, offline webhook replay bursts, and RAM exhaustion by checking T3 liveness, active registered bot threads + running T3 durable workflows (without letting interactive coding chats starve wakes), system memory, quiet hours, recent interactive chat, and per-bot hourly circuit breakers before POSTing an **opaque, slug-free** webhook payload.
+- **Structured owner decisions (`bus decision` + fail-open hook):** Tracks every open/resolved decision (`D-<n>`) in `shared/bus.sqlite`, generates `shared/pending-decisions.md` automatically, surfaces open questions in Claude Code's `UserPromptSubmit` hook (`decision-hook`, strictly fail-open) and `state/journal-auto.md`, and leads every dashboard/digest with a unified **Needs you & Decisions** box (workflow approvals, open decisions, and deduplicated action items).
 - **Hardened safety defaults:**
   - Universal hard limits (never send mail/messages, spend money, delete, deploy, auto-PR, or log secrets without explicit owner approval).
   - **Shadow mode on by default** for new worker bots (read-only for 3 runs until you approve flipping live via a question card).

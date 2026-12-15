@@ -3,6 +3,7 @@
 Single source of truth for inter-bot messages, probe watermarks, wake reservations,
 and wake audit telemetry. Keeps `<router>/state/desk/<bot>.md` router-owned.
 """
+
 from __future__ import annotations
 
 import datetime as dt
@@ -14,7 +15,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .config import load_config, now_local, router_slug as cfg_router_slug, router_state_dir
+from .config import load_config, now_local, router_state_dir
+from .config import router_slug as cfg_router_slug
 from .core import (
     BOT_SLUG_RE,
     FROM_RE,
@@ -191,9 +193,12 @@ def connect(path: Path | str, *, readonly: bool = False) -> sqlite3.Connection |
                             conn.execute(stmt)
                         opts = {r[0].upper() for r in conn.execute("PRAGMA compile_options").fetchall()}
                         if any(o == "ENABLE_FTS5" or o.startswith("ENABLE_FTS5=") for o in opts):
-                            had_fts = conn.execute(
-                                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages_fts'"
-                            ).fetchone() is not None
+                            had_fts = (
+                                conn.execute(
+                                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages_fts'"
+                                ).fetchone()
+                                is not None
+                            )
                             conn.execute("DROP TRIGGER IF EXISTS messages_fts_au")
                             for stmt in MESSAGES_FTS_STMTS:
                                 conn.execute(stmt)
@@ -226,7 +231,7 @@ def connect(path: Path | str, *, readonly: bool = False) -> sqlite3.Connection |
 def known_bot_folders(root: Path, cfg: dict[str, Any] | None = None) -> set[str]:
     c = cfg if cfg is not None else load_config(root)
     folders: set[str] = {cfg_router_slug(c)}
-    for slug in (c.get("bots") or {}):
+    for slug in c.get("bots") or {}:
         folders.add(slug.lower())
     for row in parse_registry(root / "registry.md"):
         if row.get("folder"):
@@ -328,12 +333,7 @@ def resolve_wake_class(
         raise BusError(f"--wake digest is only valid when --to {router_slug}")
     if w != "auto":
         return w
-    if (
-        priority == "urgent"
-        or kind in ("alert", "gate", "task")
-        or needs_owner
-        or bool(owner_approval)
-    ):
+    if priority == "urgent" or kind in ("alert", "gate", "task") or needs_owner or bool(owner_approval):
         return "now"
     if kind == "settled":
         return "digest"
@@ -524,7 +524,9 @@ def send_message(
             if existing is not None:
                 new_rev = int(existing["revision"]) + 1
                 merged_prio = prio if PRIO_RANK[prio] > PRIO_RANK[existing["priority"]] else existing["priority"]
-                merged_wake = wake_cls if WAKE_RANK[wake_cls] > WAKE_RANK[existing["wake_class"]] else existing["wake_class"]
+                merged_wake = (
+                    wake_cls if WAKE_RANK[wake_cls] > WAKE_RANK[existing["wake_class"]] else existing["wake_class"]
+                )
                 merged_kind = k if KIND_RANK[k] > KIND_RANK[existing["kind"]] else existing["kind"]
                 merged_nb = min(nb_iso, existing["not_before"])
                 c.execute(
@@ -798,9 +800,7 @@ def list_dead_messages(*, root: Path | str) -> list[dict[str, Any]]:
     if c is None:
         return []
     try:
-        rows = c.execute(
-            "SELECT * FROM messages WHERE status = 'dead' ORDER BY created_at ASC"
-        ).fetchall()
+        rows = c.execute("SELECT * FROM messages WHERE status = 'dead' ORDER BY created_at ASC").fetchall()
         return [dict(row) for row in rows]
     finally:
         c.close()
@@ -923,7 +923,9 @@ def _append_digest_log_idempotent(log_path: Path, slot_label: str, committed: li
         if marker in existing:
             continue
         hl = (it.get("headline") or it.get("subject") or "").replace("\n", " ").strip()
-        new_lines.append(f"- {it['created_at']} · **{it['from_bot']}** → {it['to_bot']} ({it['kind']}) · {hl} ({marker})")
+        new_lines.append(
+            f"- {it['created_at']} · **{it['from_bot']}** → {it['to_bot']} ({it['kind']}) · {hl} ({marker})"
+        )
     if not new_lines:
         return
     block = f"\n## Digest {slot_label}\n" + "\n".join(new_lines) + "\n"
@@ -1074,7 +1076,18 @@ def probe_commit(
                    last_alert_hash = excluded.last_alert_hash,
                    last_alert_at = excluded.last_alert_at,
                    consecutive_failures = excluded.consecutive_failures""",
-            (probe_id, bot.lower(), int(expected_cadence_min), now_iso, status, summary, base_str, new_ah, new_at, new_fail),
+            (
+                probe_id,
+                bot.lower(),
+                int(expected_cadence_min),
+                now_iso,
+                status,
+                summary,
+                base_str,
+                new_ah,
+                new_at,
+                new_fail,
+            ),
         )
 
         if alert_message is not None:

@@ -1,4 +1,5 @@
 """Workspace configuration (`config.json`), timezone resolution, and T3 path discovery."""
+
 from __future__ import annotations
 
 import copy
@@ -13,7 +14,7 @@ from typing import Any
 try:
     from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 except ImportError:  # pragma: no cover - Python 3.10+ always has zoneinfo
-    ZoneInfo = None  # type: ignore[assignment]
+    ZoneInfo = None  # type: ignore[misc,assignment]
     ZoneInfoNotFoundError = Exception  # type: ignore[misc,assignment]
 
 from . import __version__

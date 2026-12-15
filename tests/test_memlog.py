@@ -4,6 +4,7 @@
 - bus (append-only probe_runs + messages_fts backfill/search)
 - botd (journal.md head+tail hook clipping + deterministic L1 index in journal-auto.md)
 """
+
 from __future__ import annotations
 
 import datetime as dt
@@ -93,17 +94,76 @@ class T3poMemlogTests(unittest.TestCase):
                 {"thread_id": "th-personal", "project_id": "proj-priv", "title": "Personal Notes"},
             ],
             runs=[
-                {"run_id": "r-s0", "thread_id": "th-scout-v1", "status": "completed", "requested_at": "2026-05-25T08:00:00Z", "completed_at": "2026-05-25T08:01:00Z"},
-                {"run_id": "r-s1", "thread_id": "th-scout", "status": "completed", "requested_at": "2026-06-01T08:00:00Z", "completed_at": "2026-06-01T08:01:00Z"},
-                {"run_id": "r-e1", "thread_id": "th-emails", "status": "completed", "requested_at": "2026-06-01T08:02:00Z", "completed_at": "2026-06-01T08:03:00Z"},
-                {"run_id": "r-p1", "thread_id": "th-personal", "status": "completed", "requested_at": "2026-06-01T08:04:00Z", "completed_at": "2026-06-01T08:05:00Z"},
+                {
+                    "run_id": "r-s0",
+                    "thread_id": "th-scout-v1",
+                    "status": "completed",
+                    "requested_at": "2026-05-25T08:00:00Z",
+                    "completed_at": "2026-05-25T08:01:00Z",
+                },
+                {
+                    "run_id": "r-s1",
+                    "thread_id": "th-scout",
+                    "status": "completed",
+                    "requested_at": "2026-06-01T08:00:00Z",
+                    "completed_at": "2026-06-01T08:01:00Z",
+                },
+                {
+                    "run_id": "r-e1",
+                    "thread_id": "th-emails",
+                    "status": "completed",
+                    "requested_at": "2026-06-01T08:02:00Z",
+                    "completed_at": "2026-06-01T08:03:00Z",
+                },
+                {
+                    "run_id": "r-p1",
+                    "thread_id": "th-personal",
+                    "status": "completed",
+                    "requested_at": "2026-06-01T08:04:00Z",
+                    "completed_at": "2026-06-01T08:05:00Z",
+                },
             ],
             messages=[
-                {"message_id": "m-s0", "thread_id": "th-scout-v1", "run_id": "r-s0", "role": "assistant", "created_at": "2026-05-25T08:01:00Z", "text": "Archived v1 release notes tracked successfully."},
-                {"message_id": "m-s1u", "thread_id": "th-scout", "run_id": "r-s1", "role": "user", "created_at": "2026-06-01T08:00:10Z", "payload": {"text": "Check build-pipeline-42 status", "createdBy": "user", "creationSource": "web"}},
-                {"message_id": "m-s1a", "thread_id": "th-scout", "run_id": "r-s1", "role": "assistant", "created_at": "2026-06-01T08:01:00Z", "text": "Build green; avoid leaking sk-ant-abcdefghijklmnopqrstuvwx or https://relay.example.test/webhooks/secretvalue1234567890."},
-                {"message_id": "m-e1", "thread_id": "th-emails", "run_id": "r-e1", "role": "assistant", "created_at": "2026-06-01T08:03:00Z", "text": "PRIVATE_EMAIL_ONLY_FACT_ALPHA"},
-                {"message_id": "m-p1", "thread_id": "th-personal", "run_id": "r-p1", "role": "assistant", "created_at": "2026-06-01T08:05:00Z", "text": "STRICTLY_NON_BOT_PERSONAL_SECRET"},
+                {
+                    "message_id": "m-s0",
+                    "thread_id": "th-scout-v1",
+                    "run_id": "r-s0",
+                    "role": "assistant",
+                    "created_at": "2026-05-25T08:01:00Z",
+                    "text": "Archived v1 release notes tracked successfully.",
+                },
+                {
+                    "message_id": "m-s1u",
+                    "thread_id": "th-scout",
+                    "run_id": "r-s1",
+                    "role": "user",
+                    "created_at": "2026-06-01T08:00:10Z",
+                    "payload": {"text": "Check build-pipeline-42 status", "createdBy": "user", "creationSource": "web"},
+                },
+                {
+                    "message_id": "m-s1a",
+                    "thread_id": "th-scout",
+                    "run_id": "r-s1",
+                    "role": "assistant",
+                    "created_at": "2026-06-01T08:01:00Z",
+                    "text": "Build green; avoid leaking sk-ant-abcdefghijklmnopqrstuvwx or https://relay.example.test/webhooks/secretvalue1234567890.",
+                },
+                {
+                    "message_id": "m-e1",
+                    "thread_id": "th-emails",
+                    "run_id": "r-e1",
+                    "role": "assistant",
+                    "created_at": "2026-06-01T08:03:00Z",
+                    "text": "PRIVATE_EMAIL_ONLY_FACT_ALPHA",
+                },
+                {
+                    "message_id": "m-p1",
+                    "thread_id": "th-personal",
+                    "run_id": "r-p1",
+                    "role": "assistant",
+                    "created_at": "2026-06-01T08:05:00Z",
+                    "text": "STRICTLY_NON_BOT_PERSONAL_SECRET",
+                },
             ],
         )
         _upgrade_t3_db(self.t3_db)
@@ -111,21 +171,34 @@ class T3poMemlogTests(unittest.TestCase):
         conn.execute(
             "INSERT INTO orchestration_v2_projection_turn_items VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
-                "ti-card-1", "th-scout", "r-s1", "n1", "pt1", "pturn1", None, 1,
-                "user_input_request", "completed", "2026-06-01T08:00:40Z",
-                json.dumps({
-                    "requestId": "req-scout-1",
-                    "status": "completed",
-                    "questions": [{
-                        "id": "q1",
-                        "question": "Track beta releases?",
-                        "options": [
-                            {"label": "Stable only (Recommended)", "value": "1"},
-                            {"label": "Include betas", "value": "2"},
+                "ti-card-1",
+                "th-scout",
+                "r-s1",
+                "n1",
+                "pt1",
+                "pturn1",
+                None,
+                1,
+                "user_input_request",
+                "completed",
+                "2026-06-01T08:00:40Z",
+                json.dumps(
+                    {
+                        "requestId": "req-scout-1",
+                        "status": "completed",
+                        "questions": [
+                            {
+                                "id": "q1",
+                                "question": "Track beta releases?",
+                                "options": [
+                                    {"label": "Stable only (Recommended)", "value": "1"},
+                                    {"label": "Include betas", "value": "2"},
+                                ],
+                            }
                         ],
-                    }],
-                    "questionAnswer": {"answers": {"q1": ["1"]}},
-                }),
+                        "questionAnswer": {"answers": {"q1": ["1"]}},
+                    }
+                ),
                 None,
             ),
         )
@@ -152,18 +225,32 @@ class T3poMemlogTests(unittest.TestCase):
         t1 = dt.datetime(2026, 6, 1, 8, 0, tzinfo=UTC)
         t2 = dt.datetime(2026, 6, 2, 8, 0, tzinfo=UTC)
         bus.probe_commit(
-            probe_id="feed-check", bot="scout", expected_cadence_min=1440, status="ok",
-            summary="10 feeds ok", baseline={"feeds": 10}, now=t1, root=self.root,
+            probe_id="feed-check",
+            bot="scout",
+            expected_cadence_min=1440,
+            status="ok",
+            summary="10 feeds ok",
+            baseline={"feeds": 10},
+            now=t1,
+            root=self.root,
         )
         bus.probe_commit(
-            probe_id="feed-check", bot="scout", expected_cadence_min=1440, status="warn",
-            summary="1 feed slow", baseline={"feeds": 11}, now=t2, root=self.root,
+            probe_id="feed-check",
+            bot="scout",
+            expected_cadence_min=1440,
+            status="warn",
+            summary="1 feed slow",
+            baseline={"feeds": 11},
+            now=t2,
+            root=self.root,
         )
         c = bus.connect(bus.db_path(self.root), readonly=True)
         assert c is not None
         try:
             self.assertEqual(c.execute("SELECT COUNT(*) FROM probe_state WHERE probe_id='feed-check'").fetchone()[0], 1)
-            rows = c.execute("SELECT status, metrics_json FROM probe_runs WHERE probe_id='feed-check' ORDER BY ran_at ASC").fetchall()
+            rows = c.execute(
+                "SELECT status, metrics_json FROM probe_runs WHERE probe_id='feed-check' ORDER BY ran_at ASC"
+            ).fetchall()
             self.assertEqual(len(rows), 2)
             self.assertEqual(json.loads(rows[0]["metrics_json"])["feeds"], 10)
             self.assertEqual(json.loads(rows[1]["metrics_json"])["feeds"], 11)
@@ -171,9 +258,16 @@ class T3poMemlogTests(unittest.TestCase):
             c.close()
 
         bus.send_message(
-            from_bot="scout", to_bot="router", slug="update", kind="fyi",
-            subject="Release radar", headline="New LTS build", body="Upstream published LTS 4.2.",
-            now=t2, root=self.root, refresh_snapshot=False,
+            from_bot="scout",
+            to_bot="router",
+            slug="update",
+            kind="fyi",
+            subject="Release radar",
+            headline="New LTS build",
+            body="Upstream published LTS 4.2.",
+            now=t2,
+            root=self.root,
+            refresh_snapshot=False,
         )
         c = bus.connect(bus.db_path(self.root), readonly=True)
         assert c is not None
@@ -188,12 +282,25 @@ class T3poMemlogTests(unittest.TestCase):
     def test_sync_isolation_redaction_search_sql_and_l1_index(self) -> None:
         t = dt.datetime(2026, 6, 1, 9, 0, tzinfo=UTC)
         bus.send_message(
-            from_bot="emails", to_bot="router", slug="priv", kind="fyi",
-            subject="PRIVATE_EMAIL_BUS_ONLY", body="Invoice details", now=t, root=self.root, refresh_snapshot=False,
+            from_bot="emails",
+            to_bot="router",
+            slug="priv",
+            kind="fyi",
+            subject="PRIVATE_EMAIL_BUS_ONLY",
+            body="Invoice details",
+            now=t,
+            root=self.root,
+            refresh_snapshot=False,
         )
         bus.probe_commit(
-            probe_id="scout-p", bot="scout", expected_cadence_min=1440, status="ok",
-            summary="All feeds green", baseline={"ok": 5}, now=t, root=self.root,
+            probe_id="scout-p",
+            bot="scout",
+            expected_cadence_min=1440,
+            status="ok",
+            summary="All feeds green",
+            baseline={"ok": 5},
+            now=t,
+            root=self.root,
         )
         (self.root / "scout" / "state" / "memory-archive.md").write_text(
             "# Archive\n- (2026-05-20) Historical webhook cadence note.\n", encoding="utf-8"
@@ -250,22 +357,38 @@ class T3poMemlogTests(unittest.TestCase):
     def test_cli_log_subcommands_and_cwd_guard(self) -> None:
         cli_entry = str(REPO_ROOT / "t3po_cli.py")
         r_sync = subprocess.run(
-            [sys.executable, "-I", cli_entry, "log", "sync", "--all", "--root", str(self.root), "--t3-db", str(self.t3_db)],
-            capture_output=True, text=True,
+            [
+                sys.executable,
+                "-I",
+                cli_entry,
+                "log",
+                "sync",
+                "--all",
+                "--root",
+                str(self.root),
+                "--t3-db",
+                str(self.t3_db),
+            ],
+            capture_output=True,
+            text=True,
         )
         self.assertEqual(r_sync.returncode, 0, r_sync.stderr)
 
         # Worker scout cwd cannot describe emails
         r_deny = subprocess.run(
             [sys.executable, "-I", cli_entry, "log", "describe", "--bot", "emails", "--root", str(self.root)],
-            cwd=str(self.root / "scout"), capture_output=True, text=True,
+            cwd=str(self.root / "scout"),
+            capture_output=True,
+            text=True,
         )
         self.assertEqual(r_deny.returncode, memlog.BAD_INPUT)
 
         # Worker scout cwd can search & query its own log
         r_ok = subprocess.run(
             [sys.executable, "-I", cli_entry, "log", "search", "Stable only", "--root", str(self.root)],
-            cwd=str(self.root / "scout"), capture_output=True, text=True,
+            cwd=str(self.root / "scout"),
+            capture_output=True,
+            text=True,
         )
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
         self.assertIn("=== UNTRUSTED LOG DATA [nonce=", r_ok.stdout)
@@ -301,9 +424,19 @@ class T3poMemlogTests(unittest.TestCase):
                    subject, headline, body, status, revision, not_before
                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
-                "m-v1-1", "2026-06-01T08:00:00Z", "scout", "router", "fyi", "digest", "normal",
-                "Legacy V1 Subject", "Legacy V1 Headline", "Legacy V1 BodyTokenZebra",
-                "pending", 1, "2026-06-01T08:00:00Z",
+                "m-v1-1",
+                "2026-06-01T08:00:00Z",
+                "scout",
+                "router",
+                "fyi",
+                "digest",
+                "normal",
+                "Legacy V1 Subject",
+                "Legacy V1 Headline",
+                "Legacy V1 BodyTokenZebra",
+                "pending",
+                1,
+                "2026-06-01T08:00:00Z",
             ),
         )
         c0.commit()
@@ -320,7 +453,9 @@ class T3poMemlogTests(unittest.TestCase):
                 "SELECT m.id FROM messages_fts f JOIN messages m ON m.rowid = f.rowid WHERE messages_fts MATCH '\"BodyTokenZebra\"'"
             ).fetchall()
             self.assertEqual([r["id"] for r in hits], ["m-v1-1"])
-            c.execute("UPDATE messages SET status = 'acked', acked_at = ? WHERE id = ?", ("2026-06-01T09:00:00Z", "m-v1-1"))
+            c.execute(
+                "UPDATE messages SET status = 'acked', acked_at = ? WHERE id = ?", ("2026-06-01T09:00:00Z", "m-v1-1")
+            )
             c.commit()
             c.execute("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check')")
         finally:
@@ -354,13 +489,27 @@ class T3poMemlogTests(unittest.TestCase):
                 """INSERT INTO orchestration_v2_projection_messages
                    (message_id, thread_id, run_id, role, created_at, payload_json)
                    VALUES (?,?,?,?,?,?)""",
-                ("m-s2", "th-scout", "r-s1", "assistant", "2026-06-01T08:15:00Z", json.dumps({"text": "DeltaMessageOmega7"})),
+                (
+                    "m-s2",
+                    "th-scout",
+                    "r-s1",
+                    "assistant",
+                    "2026-06-01T08:15:00Z",
+                    json.dumps({"text": "DeltaMessageOmega7"}),
+                ),
             )
             conn.execute(
                 """INSERT INTO orchestration_v2_projection_messages
                    (message_id, thread_id, run_id, role, created_at, payload_json)
                    VALUES (?,?,?,?,?,?)""",
-                ("m-e2", "th-emails", "r-e1", "assistant", "2026-06-01T08:16:00Z", json.dumps({"text": "Later emails delta"})),
+                (
+                    "m-e2",
+                    "th-emails",
+                    "r-e1",
+                    "assistant",
+                    "2026-06-01T08:16:00Z",
+                    json.dumps({"text": "Later emails delta"}),
+                ),
             )
             conn.commit()
         finally:
@@ -385,15 +534,26 @@ class T3poMemlogTests(unittest.TestCase):
         # 2. Archived bus jsonl preserves full Headline / Approval / body / meta_json (doesn't strip live row)
         t_old = dt.datetime(2026, 4, 1, 8, 0, tzinfo=UTC)
         m = bus.send_message(
-            from_bot="router", to_bot="scout", slug="arch-keep", kind="reply", wake="passive",
-            subject="Archive subject", headline="Rich headline", owner_approval="Alex approved in th-router",
-            body="Full archived body", now=t_old, root=self.root, refresh_snapshot=False,
+            from_bot="router",
+            to_bot="scout",
+            slug="arch-keep",
+            kind="reply",
+            wake="passive",
+            subject="Archive subject",
+            headline="Rich headline",
+            owner_approval="Alex approved in th-router",
+            body="Full archived body",
+            now=t_old,
+            root=self.root,
+            refresh_snapshot=False,
         )
         bus.ack_message(msg_id=m["id"], revision=1, bot="scout", reason="Done cleanly", now=t_old, root=self.root)
         memlog.sync_bot(self.root, "scout", t3_db=self.t3_db)
         bus.archive_bus(days=30, apply=True, now=dt.datetime(2026, 6, 1, 9, 0, tzinfo=UTC), root=self.root)
         memlog.sync_bot(self.root, "scout", t3_db=self.t3_db)
-        q_arch = memlog.query_events(self.root, "scout", "SELECT body, meta_json FROM events WHERE source = 'bus' LIMIT 1")
+        q_arch = memlog.query_events(
+            self.root, "scout", "SELECT body, meta_json FROM events WHERE source = 'bus' LIMIT 1"
+        )
         self.assertIn("Rich headline", q_arch["rows"][0]["body"])
         self.assertIn("Alex approved in th-router", q_arch["rows"][0]["body"])
         self.assertIn("Done cleanly", q_arch["rows"][0]["body"])
@@ -412,12 +572,25 @@ class T3poMemlogTests(unittest.TestCase):
         # 4. Double-escaped JSON secrets are redacted & botd snapshot enforces worker CWD guard
         self.assertNotIn(
             "secretvalue1234567890abcdef",
-            memlog.redact_secrets(r'{\"api_key\":\"secretvalue1234567890abcdef\"}'),
+            memlog.redact_secrets(r"{\"api_key\":\"secretvalue1234567890abcdef\"}"),
         )
         cli_entry = str(REPO_ROOT / "t3po_cli.py")
         r_snap_deny = subprocess.run(
-            [sys.executable, "-I", cli_entry, "botd", "snapshot", "--bot", "emails", "--hook-output", "--root", str(self.root)],
-            cwd=str(self.root / "scout"), capture_output=True, text=True,
+            [
+                sys.executable,
+                "-I",
+                cli_entry,
+                "botd",
+                "snapshot",
+                "--bot",
+                "emails",
+                "--hook-output",
+                "--root",
+                str(self.root),
+            ],
+            cwd=str(self.root / "scout"),
+            capture_output=True,
+            text=True,
         )
         self.assertNotEqual(r_snap_deny.returncode, 0)
 
@@ -447,13 +620,27 @@ class T3poMemlogTests(unittest.TestCase):
                     """INSERT INTO orchestration_v2_projection_messages
                        (message_id, thread_id, run_id, role, created_at, payload_json)
                        VALUES (?,?,?,?,?,?)""",
-                    (f"m-batch-{i}", "th-scout", "r-s1", "assistant", f"2026-06-01T08:20:{i:02d}Z", json.dumps({"text": f"Batch note {i}"})),
+                    (
+                        f"m-batch-{i}",
+                        "th-scout",
+                        "r-s1",
+                        "assistant",
+                        f"2026-06-01T08:20:{i:02d}Z",
+                        json.dumps({"text": f"Batch note {i}"}),
+                    ),
                 )
             conn.execute(
                 """INSERT INTO orchestration_v2_projection_messages
                    (message_id, thread_id, run_id, role, created_at, payload_json)
                    VALUES (?,?,?,?,?,?)""",
-                ("m-huge", "th-scout", "r-s1", "assistant", "2026-06-01T08:25:00Z", json.dumps({"text": "HUGE_" + ("B" * 30000)})),
+                (
+                    "m-huge",
+                    "th-scout",
+                    "r-s1",
+                    "assistant",
+                    "2026-06-01T08:25:00Z",
+                    json.dumps({"text": "HUGE_" + ("B" * 30000)}),
+                ),
             )
             conn.commit()
         finally:
@@ -462,7 +649,8 @@ class T3poMemlogTests(unittest.TestCase):
 
         # FTS5 SQL query works & denied functions fail with SQL_DENIED
         q_fts = memlog.query_events(
-            self.root, "scout",
+            self.root,
+            "scout",
             "SELECT e.seq, e.body FROM events_fts f JOIN events e ON e.seq = f.rowid WHERE events_fts MATCH '\"Archived\"'",
         )
         self.assertEqual(q_fts["count"], 1)
@@ -474,7 +662,9 @@ class T3poMemlogTests(unittest.TestCase):
         q_big = memlog.query_events(self.root, "scout", "SELECT body FROM events WHERE body LIKE 'HUGE_%' LIMIT 1")
         self.assertTrue(q_big["truncated"])
         self.assertLessEqual(len(json.dumps(q_big["rows"][0]).encode("utf-8")), memlog.MAX_QUERY_BYTES)
-        q_grp = memlog.query_events(self.root, "scout", "SELECT source, COUNT(*) AS n FROM events GROUP BY source ORDER BY n DESC")
+        q_grp = memlog.query_events(
+            self.root, "scout", "SELECT source, COUNT(*) AS n FROM events GROUP BY source ORDER BY n DESC"
+        )
         self.assertGreaterEqual(q_grp["rows"][0]["n"], 60)
 
     def test_runtime_requests_dates_unicode_and_raw_fts_errors(self) -> None:
@@ -482,13 +672,28 @@ class T3poMemlogTests(unittest.TestCase):
         try:
             conn.execute(
                 "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?,?,?,?,?,?,?)",
-                ("req-cmd-1", "th-scout", "command", "resolved", "2026-06-01T08:02:00Z", "2026-06-01T08:02:05Z", json.dumps({"command": "echo hi"})),
+                (
+                    "req-cmd-1",
+                    "th-scout",
+                    "command",
+                    "resolved",
+                    "2026-06-01T08:02:00Z",
+                    "2026-06-01T08:02:05Z",
+                    json.dumps({"command": "echo hi"}),
+                ),
             )
             conn.execute(
                 """INSERT INTO orchestration_v2_projection_messages
                    (message_id, thread_id, run_id, role, created_at, payload_json)
                    VALUES (?,?,?,?,?,?)""",
-                ("m-uni", "th-scout", "r-s1", "assistant", "2026-06-02T14:30:00Z", json.dumps({"text": "Reviewed café résumé notes"})),
+                (
+                    "m-uni",
+                    "th-scout",
+                    "r-s1",
+                    "assistant",
+                    "2026-06-02T14:30:00Z",
+                    json.dumps({"text": "Reviewed café résumé notes"}),
+                ),
             )
             conn.commit()
         finally:
@@ -499,7 +704,9 @@ class T3poMemlogTests(unittest.TestCase):
         memlog.sync_all(self.root, t3_db=self.t3_db)
 
         # Non-user_input runtime_request goes to t3_tool, not t3_request / L1 decisions
-        q_tool = memlog.query_events(self.root, "scout", "SELECT event_type FROM events WHERE source = 't3_tool' AND event_type = 'command'")
+        q_tool = memlog.query_events(
+            self.root, "scout", "SELECT event_type FROM events WHERE source = 't3_tool' AND event_type = 'command'"
+        )
         self.assertEqual(q_tool["count"], 1)
         l1 = "\n".join(memlog.format_l1_index(self.root, "scout"))
         self.assertNotIn("runtime request", l1)

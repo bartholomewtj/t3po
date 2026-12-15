@@ -1,4 +1,5 @@
 """Cross-cutting regression tests covering CLI, scheduling, onboarding, and security invariants."""
+
 from __future__ import annotations
 
 import datetime as dt
@@ -17,7 +18,10 @@ from t3po.core import fmt_utc
 
 CLI_ENTRY = REPO_ROOT / "t3po_cli.py"
 UTC = dt.timezone.utc
-GOOD_MEM = lambda: {"commit_frac": 0.40, "free_gb": 12.0, "total_gb": 32.0}
+
+
+def GOOD_MEM() -> dict[str, float]:
+    return {"commit_frac": 0.40, "free_gb": 12.0, "total_gb": 32.0}
 
 
 class ReviewRegressionTests(unittest.TestCase):
@@ -34,12 +38,26 @@ class ReviewRegressionTests(unittest.TestCase):
         # Exact README.md / SETUP.md command order (`init --root ...`) + unpadded 8:30
         r = subprocess.run(
             [
-                sys.executable, "-I", str(CLI_ENTRY),
-                "init", "--root", str(self.root), "--owner", "Alex",
-                "--digest-slots", "8:30,13:00,18:30", "--timezone", "+10:00",
-                "--secrets-dir", str(self.secrets), "--json",
+                sys.executable,
+                "-I",
+                str(CLI_ENTRY),
+                "init",
+                "--root",
+                str(self.root),
+                "--owner",
+                "Alex",
+                "--digest-slots",
+                "8:30,13:00,18:30",
+                "--timezone",
+                "+10:00",
+                "--secrets-dir",
+                str(self.secrets),
+                "--json",
             ],
-            capture_output=True, text=True, cwd=str(REPO_ROOT), timeout=20,
+            capture_output=True,
+            text=True,
+            cwd=str(REPO_ROOT),
+            timeout=20,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         cfg = load_config(self.root)
@@ -54,8 +72,12 @@ class ReviewRegressionTests(unittest.TestCase):
 
     def test_t3_only_zero_coalescing_dispatches_immediately(self) -> None:
         scaffold.init_workspace(
-            self.root, owner_name="Alex", timezone="UTC", scheduler_mode="t3-only",
-            secrets_dir=self.secrets, t3_db_path=str(self.t3_db),
+            self.root,
+            owner_name="Alex",
+            timezone="UTC",
+            scheduler_mode="t3-only",
+            secrets_dir=self.secrets,
+            t3_db_path=str(self.t3_db),
         )
         scaffold.add_bot(self.root, slug="emails", name="Emails", blueprint="emails")
         scaffold.wire_bot(self.root, slug="router", thread_id="th-r")
@@ -65,19 +87,34 @@ class ReviewRegressionTests(unittest.TestCase):
 
         t = dt.datetime(2026, 6, 1, 10, 0, tzinfo=UTC)
         msg = bus.send_message(
-            from_bot="emails", to_bot="router", slug="ask", kind="task", needs_owner=True,
-            now=t, root=self.root,
+            from_bot="emails",
+            to_bot="router",
+            slug="ask",
+            kind="task",
+            needs_owner=True,
+            now=t,
+            root=self.root,
         )
         self.assertEqual(msg["not_before"], fmt_utc(t))
         res = dispatch.dispatch_once(
-            only_bot="router", now=t, root=self.root, t3_db=self.t3_db, sdir=self.secrets,
-            mem_fn=GOOD_MEM, t3_alive_fn=lambda: True, post_fn=lambda u, p: ("ok", "200"),
+            only_bot="router",
+            now=t,
+            root=self.root,
+            t3_db=self.t3_db,
+            sdir=self.secrets,
+            mem_fn=GOOD_MEM,
+            t3_alive_fn=lambda: True,
+            post_fn=lambda u, p: ("ok", "200"),
         )
         self.assertEqual(len(res["sent"]), 1)
 
     def test_utc_timestamp_normalization_across_mixed_offsets(self) -> None:
         scaffold.init_workspace(
-            self.root, owner_name="Alex", timezone="+10:00", secrets_dir=self.secrets, t3_db_path=str(self.t3_db),
+            self.root,
+            owner_name="Alex",
+            timezone="+10:00",
+            secrets_dir=self.secrets,
+            t3_db_path=str(self.t3_db),
         )
         scaffold.add_bot(self.root, slug="emails", name="Emails", blueprint="emails")
         scaffold.wire_bot(self.root, slug="router", thread_id="th-r")
@@ -88,12 +125,23 @@ class ReviewRegressionTests(unittest.TestCase):
         tz10 = dt.timezone(dt.timedelta(hours=10))
         t_local = dt.datetime(2026, 6, 1, 13, 0, tzinfo=tz10)
         bus.send_message(
-            from_bot="emails", to_bot="router", slug="future", kind="task", wake="now",
-            not_before="2026-06-01T12:00:00Z", now=t_local, root=self.root,
+            from_bot="emails",
+            to_bot="router",
+            slug="future",
+            kind="task",
+            wake="now",
+            not_before="2026-06-01T12:00:00Z",
+            now=t_local,
+            root=self.root,
         )
         res = dispatch.dispatch_once(
-            now=t_local, root=self.root, t3_db=self.t3_db, sdir=self.secrets,
-            mem_fn=GOOD_MEM, t3_alive_fn=lambda: True, post_fn=lambda u, p: ("ok", "200"),
+            now=t_local,
+            root=self.root,
+            t3_db=self.t3_db,
+            sdir=self.secrets,
+            mem_fn=GOOD_MEM,
+            t3_alive_fn=lambda: True,
+            post_fn=lambda u, p: ("ok", "200"),
         )
         self.assertEqual(res["status"], "idle")
         self.assertEqual(res["sent"], [])
@@ -107,8 +155,11 @@ class ReviewRegressionTests(unittest.TestCase):
         stale_iso = fmt_utc(t - dt.timedelta(minutes=25))
         for tname in ("t3po-ws-Dispatch", "io.t3po.ws.dispatch.plist", "t3po-ws-dispatch.timer"):
             probs = dispatch.check_probe_heartbeats(
-                self.root, t,
-                schtasks_fn=lambda n=tname: [{"taskName": n, "state": "ready", "lastTaskResult": 0, "lastRunTime": stale_iso}],
+                self.root,
+                t,
+                schtasks_fn=lambda n=tname: [
+                    {"taskName": n, "state": "ready", "lastTaskResult": 0, "lastRunTime": stale_iso}
+                ],
             )
             self.assertEqual(len(probs), 1, f"failed to detect stale dispatch for {tname}")
             self.assertEqual(probs[0]["status"], "stale")
@@ -118,10 +169,22 @@ class ReviewRegressionTests(unittest.TestCase):
         create_fixture_t3_db(self.t3_db, threads=[])
         t = dt.datetime(2026, 6, 1, 8, 30, tzinfo=UTC)
         bus.send_message(
-            from_bot="router", to_bot="router", slug="welcome", kind="fyi", wake="digest",
-            headline="t3po fleet initialized", now=t, root=self.root,
+            from_bot="router",
+            to_bot="router",
+            slug="welcome",
+            kind="fyi",
+            wake="digest",
+            headline="t3po fleet initialized",
+            now=t,
+            root=self.root,
         )
-        pf = dashboard.run_digest_preflight(self.root, title="Morning digest", slot="08:30", status_data={"dbConnected": True, "bots": [], "threadStatus": {}}, now=t)
+        pf = dashboard.run_digest_preflight(
+            self.root,
+            title="Morning digest",
+            slot="08:30",
+            status_data={"dbConnected": True, "bots": [], "threadStatus": {}},
+            now=t,
+        )
         self.assertTrue(pf["hasContent"])
         self.assertEqual(pf["digest"]["cards"][0]["id"], "system")
         self.assertIn("t3po fleet initialized", pf["digest"]["cards"][0]["headline"])
@@ -136,15 +199,27 @@ class ReviewRegressionTests(unittest.TestCase):
         t_now = dt.datetime(2026, 6, 1, 10, 0, tzinfo=UTC)
         # Worker ran again later (`th-e` requestedAt 09:00 on Jun 1), while an old needs_owner (owner_view=0) was acked on Apr 1
         m = bus.send_message(
-            from_bot="emails", to_bot="router", slug="dec", kind="task", needs_owner=True, owner_view=False,
-            now=t_old, root=self.root,
+            from_bot="emails",
+            to_bot="router",
+            slug="dec",
+            kind="task",
+            needs_owner=True,
+            owner_view=False,
+            now=t_old,
+            root=self.root,
         )
         bus.ack_message(msg_id=m["id"], revision=1, bot="router", now=t_old, root=self.root)
         create_fixture_t3_db(
             self.t3_db,
             threads=[{"thread_id": "th-r"}, {"thread_id": "th-e"}],
             runs=[
-                {"run_id": "r1", "thread_id": "th-e", "status": "completed", "requested_at": "2026-06-01T09:00:00Z", "completed_at": "2026-06-01T09:05:00Z"},
+                {
+                    "run_id": "r1",
+                    "thread_id": "th-e",
+                    "status": "completed",
+                    "requested_at": "2026-06-01T09:00:00Z",
+                    "completed_at": "2026-06-01T09:05:00Z",
+                },
             ],
         )
         st = botd.collect_status(self.root, db_path=self.t3_db, last_messages=True, now=t_now)
@@ -161,14 +236,31 @@ class ReviewRegressionTests(unittest.TestCase):
         env = {**os.environ, "T3PO_SECRETS_DIR": str(self.secrets)}
 
         # UTF-8 curly quotes + em-dash + arrow via stdin under `python -I`
-        utf8_body = "Status — “all clear” → 3 archived · 0 urgent\n".encode("utf-8")
+        utf8_body = "Status — “all clear” → 3 archived · 0 urgent\n".encode()
         r1 = subprocess.run(
             [
-                sys.executable, "-I", str(launcher),
-                "bus", "send", "--from", "emails", "--to", "router", "--slug", "utf8",
-                "--wake", "digest", "--body-file", "-", "--no-dispatch", "--json",
+                sys.executable,
+                "-I",
+                str(launcher),
+                "bus",
+                "send",
+                "--from",
+                "emails",
+                "--to",
+                "router",
+                "--slug",
+                "utf8",
+                "--wake",
+                "digest",
+                "--body-file",
+                "-",
+                "--no-dispatch",
+                "--json",
             ],
-            input=utf8_body, capture_output=True, env=env, timeout=20,
+            input=utf8_body,
+            capture_output=True,
+            env=env,
+            timeout=20,
         )
         self.assertEqual(r1.returncode, 0, r1.stderr.decode("utf-8", errors="replace"))
 
@@ -176,7 +268,10 @@ class ReviewRegressionTests(unittest.TestCase):
         bom_url = "\ufeffhttps://relay.example/bom-safe\n".encode("utf-8")
         r2 = subprocess.run(
             [sys.executable, "-I", str(launcher), "secret", "set-wake", "--bot", "emails", "--stdin"],
-            input=bom_url, capture_output=True, env=env, timeout=20,
+            input=bom_url,
+            capture_output=True,
+            env=env,
+            timeout=20,
         )
         self.assertEqual(r2.returncode, 0, r2.stderr.decode("utf-8", errors="replace"))
         self.assertEqual(platform_ops.load_webhook_url("emails", self.secrets), "https://relay.example/bom-safe")
@@ -188,7 +283,14 @@ class ReviewRegressionTests(unittest.TestCase):
             scaffold.add_bot(self.root, slug="bad", name="Bad", blueprint="custom", schedule="every tuesday maybe")
 
         # On-demand emails omits EM-1.md
-        scaffold.add_bot(self.root, slug="emails-od", name="Emails OD", blueprint="emails", schedule="none", mcp_provider="claude_ai_gmail")
+        scaffold.add_bot(
+            self.root,
+            slug="emails-od",
+            name="Emails OD",
+            blueprint="emails",
+            schedule="none",
+            mcp_provider="claude_ai_gmail",
+        )
         self.assertFalse((self.root / "emails-od" / "tasks" / "EM-1.md").exists())
 
         # Start paused with mcp_provider=none, then unpause via wire-bot with google_gmail -> regenerates deny + activates EM-1
@@ -213,11 +315,21 @@ class ReviewRegressionTests(unittest.TestCase):
         create_fixture_t3_db(
             self.t3_db,
             threads=[{"thread_id": "th-r"}, {"thread_id": "th-s"}],
-            tasks=[{
-                "task_id": "task-w-s", "title": "W-WAKE Scout wake", "prompt": parsed["prompt"],
-                "schedule": {"type": "webhook", "filters": [{"path": "body.wake", "op": "equals", "value": "now"}], "dedupe": {"replayKey": "{{body.attemptId}}"}, "maxDeliveryAgeMinutes": 10},
-                "thread_id": None, "thread_mode": "fresh_session",
-            }],
+            tasks=[
+                {
+                    "task_id": "task-w-s",
+                    "title": "W-WAKE Scout wake",
+                    "prompt": parsed["prompt"],
+                    "schedule": {
+                        "type": "webhook",
+                        "filters": [{"path": "body.wake", "op": "equals", "value": "now"}],
+                        "dedupe": {"replayKey": "{{body.attemptId}}"},
+                        "maxDeliveryAgeMinutes": 10,
+                    },
+                    "thread_id": None,
+                    "thread_mode": "fresh_session",
+                }
+            ],
         )
         st = botd.collect_status(self.root, db_path=self.t3_db)
         self.assertTrue(any(it["kind"] == "thread" and "UNBOUND" in it["detail"] for it in st["tasksDrift"]["items"]))
@@ -236,7 +348,9 @@ class ReviewRegressionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             scaffold.wire_bot(self.root, slug="router", task_updates={"MISSING": "id-1"})
         self.assertTrue(platform_ops.match_t3_process_name("/usr/local/bin/t3 --port 3773", argv0="/usr/local/bin/t3"))
-        self.assertTrue(platform_ops.match_t3_process_name("/usr/bin/t3-code --user-data-dir=/tmp/t3", argv0="/usr/bin/t3-code"))
+        self.assertTrue(
+            platform_ops.match_t3_process_name("/usr/bin/t3-code --user-data-dir=/tmp/t3", argv0="/usr/bin/t3-code")
+        )
 
         # Tracker HTML contains strict numeric regex so ISO dates sort chronologically
         th = tracker.render_tracker_html("| Date | Name |\n|---|---|\n| 2026-06-01 | A |\n| 2026-05-15 | B |\n")
@@ -244,8 +358,12 @@ class ReviewRegressionTests(unittest.TestCase):
 
     def test_ack_releases_reservation_and_t3_only_followup_succeeds(self) -> None:
         scaffold.init_workspace(
-            self.root, owner_name="Alex", timezone="UTC", scheduler_mode="t3-only",
-            secrets_dir=self.secrets, t3_db_path=str(self.t3_db),
+            self.root,
+            owner_name="Alex",
+            timezone="UTC",
+            scheduler_mode="t3-only",
+            secrets_dir=self.secrets,
+            t3_db_path=str(self.t3_db),
         )
         scaffold.add_bot(self.root, slug="emails", name="Emails", blueprint="emails")
         scaffold.wire_bot(self.root, slug="router", thread_id="th-r")
@@ -254,10 +372,18 @@ class ReviewRegressionTests(unittest.TestCase):
         create_fixture_t3_db(self.t3_db, threads=[{"thread_id": "th-r"}, {"thread_id": "th-e"}])
 
         t = dt.datetime(2026, 6, 1, 10, 0, tzinfo=UTC)
-        m1 = bus.send_message(from_bot="router", to_bot="emails", slug="w1", kind="task", wake="now", now=t, root=self.root)
+        m1 = bus.send_message(
+            from_bot="router", to_bot="emails", slug="w1", kind="task", wake="now", now=t, root=self.root
+        )
         r1 = dispatch.dispatch_once(
-            only_bot="emails", now=t, root=self.root, t3_db=self.t3_db, sdir=self.secrets,
-            mem_fn=GOOD_MEM, t3_alive_fn=lambda: True, post_fn=lambda u, p: ("ok", "200"),
+            only_bot="emails",
+            now=t,
+            root=self.root,
+            t3_db=self.t3_db,
+            sdir=self.secrets,
+            mem_fn=GOOD_MEM,
+            t3_alive_fn=lambda: True,
+            post_fn=lambda u, p: ("ok", "200"),
         )
         self.assertEqual(len(r1["sent"]), 1)
         bus.ack_message(msg_id=m1["id"], revision=1, bot="emails", now=t + dt.timedelta(seconds=20), root=self.root)
@@ -266,14 +392,23 @@ class ReviewRegressionTests(unittest.TestCase):
         t2 = t + dt.timedelta(seconds=45)
         bus.send_message(from_bot="router", to_bot="emails", slug="w2", kind="task", wake="now", now=t2, root=self.root)
         r2 = dispatch.dispatch_once(
-            only_bot="emails", now=t2, root=self.root, t3_db=self.t3_db, sdir=self.secrets,
-            mem_fn=GOOD_MEM, t3_alive_fn=lambda: True, post_fn=lambda u, p: ("ok", "200"),
+            only_bot="emails",
+            now=t2,
+            root=self.root,
+            t3_db=self.t3_db,
+            sdir=self.secrets,
+            mem_fn=GOOD_MEM,
+            t3_alive_fn=lambda: True,
+            post_fn=lambda u, p: ("ok", "200"),
         )
         self.assertEqual(len(r2["sent"]), 1)
 
     def test_digest_cadence_single_slot_and_slot_path_traversal_blocked(self) -> None:
         scaffold.init_workspace(
-            self.root, owner_name="Alex", timezone="UTC", digest_slots=[{"id": "DG-1", "time": "08:30", "title": "Morning"}],
+            self.root,
+            owner_name="Alex",
+            timezone="UTC",
+            digest_slots=[{"id": "DG-1", "time": "08:30", "title": "Morning"}],
             t3_db_path=str(self.t3_db),
         )
         create_fixture_t3_db(self.t3_db, threads=[])
@@ -301,14 +436,28 @@ class ReviewRegressionTests(unittest.TestCase):
         # Current-run needs_owner (owner_view=False) acked in router -> must unblock settle immediately!
         t_run = dt.datetime(2026, 6, 1, 8, 15, tzinfo=UTC)
         m = bus.send_message(
-            from_bot="emails", to_bot="router", slug="q1", kind="task", needs_owner=True, owner_view=False,
-            now=t_run + dt.timedelta(seconds=30), root=self.root,
+            from_bot="emails",
+            to_bot="router",
+            slug="q1",
+            kind="task",
+            needs_owner=True,
+            owner_view=False,
+            now=t_run + dt.timedelta(seconds=30),
+            root=self.root,
         )
         bus.ack_message(msg_id=m["id"], revision=1, bot="router", now=t_run + dt.timedelta(minutes=2), root=self.root)
         create_fixture_t3_db(
             self.t3_db,
             threads=[{"thread_id": "th-r"}, {"thread_id": "th-e"}],
-            runs=[{"run_id": "r1", "thread_id": "th-e", "status": "completed", "requested_at": "2026-06-01T08:15:00Z", "completed_at": "2026-06-01T08:16:00Z"}],
+            runs=[
+                {
+                    "run_id": "r1",
+                    "thread_id": "th-e",
+                    "status": "completed",
+                    "requested_at": "2026-06-01T08:15:00Z",
+                    "completed_at": "2026-06-01T08:16:00Z",
+                }
+            ],
         )
         t_chk = dt.datetime(2026, 6, 1, 9, 0, tzinfo=UTC)
         st = botd.collect_status(self.root, db_path=self.t3_db, last_messages=True, now=t_chk)
@@ -316,7 +465,15 @@ class ReviewRegressionTests(unittest.TestCase):
 
         # health_gate after 72h weekend sleep must NOT flag itself stale!
         t_fri = dt.datetime(2026, 6, 5, 7, 30, tzinfo=UTC)
-        bus.probe_commit(probe_id="health-gate", bot="router", expected_cadence_min=1500, status="ok", summary="green", now=t_fri, root=self.root)
+        bus.probe_commit(
+            probe_id="health-gate",
+            bot="router",
+            expected_cadence_min=1500,
+            status="ok",
+            summary="green",
+            now=t_fri,
+            root=self.root,
+        )
         t_mon = t_fri + dt.timedelta(hours=72)
         hg = dispatch.health_gate(dry_run=True, now=t_mon, root=self.root, t3_db=self.t3_db)
         self.assertFalse(any("probe/scheduler" in r for r in hg["reasons"]))
@@ -350,7 +507,9 @@ class ReviewRegressionTests(unittest.TestCase):
             "# Pending Decisions\n\n| # | Decision | From | Deadline | Options |\n| --- | --- | --- | --- | --- |\n",
             encoding="utf-8",
         )
-        pf = dashboard.run_digest_preflight(self.root, title="Morning", slot="08:30", status_data={"dbConnected": True, "bots": [], "threadStatus": {}})
+        pf = dashboard.run_digest_preflight(
+            self.root, title="Morning", slot="08:30", status_data={"dbConnected": True, "bots": [], "threadStatus": {}}
+        )
         self.assertFalse(pf["hasContent"])
 
         # `--mcp-provider custom` without `--custom-mcp-prefix` fails closed!
@@ -379,6 +538,7 @@ class ReviewRegressionTests(unittest.TestCase):
 
     def test_cold_start_onboarding_invariants(self) -> None:
         from unittest import mock
+
         from t3po import cli as t3po_cli
         from t3po.config import default_config, timezone_warning
 
@@ -423,8 +583,12 @@ class ReviewRegressionTests(unittest.TestCase):
 
         # 5. Full dashboard renders queued router/system digest notices (Phase 4 welcome item)
         scaffold.init_workspace(
-            self.root, owner_name="Alex", timezone="UTC", scheduler_mode="t3-only",
-            digest_slots=[], t3_db_path=str(self.t3_db),
+            self.root,
+            owner_name="Alex",
+            timezone="UTC",
+            scheduler_mode="t3-only",
+            digest_slots=[],
+            t3_db_path=str(self.t3_db),
         )
         create_fixture_t3_db(self.t3_db, threads=[])
         fw = (self.root / "shared" / "FRAMEWORK.md").read_text(encoding="utf-8")
@@ -434,10 +598,20 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertNotIn("Ack the triggering `RT-1` gate row", rt1)
 
         bus.send_message(
-            from_bot="router", to_bot="router", slug="setup-complete", kind="fyi", wake="digest",
-            headline="t3po fleet initialized", root=self.root,
+            from_bot="router",
+            to_bot="router",
+            slug="setup-complete",
+            kind="fyi",
+            wake="digest",
+            headline="t3po fleet initialized",
+            root=self.root,
         )
-        d1 = dashboard.render_dashboard(self.root, title="t3po dashboard", view="full", status_data={"dbConnected": True, "bots": [], "threadStatus": {}})
+        d1 = dashboard.render_dashboard(
+            self.root,
+            title="t3po dashboard",
+            view="full",
+            status_data={"dbConnected": True, "bots": [], "threadStatus": {}},
+        )
         self.assertEqual(d1["exitCode"], 0)
         html_txt = (self.root / "router" / "state" / "dashboard.html").read_text(encoding="utf-8")
         self.assertIn("t3po fleet initialized", html_txt)
@@ -470,8 +644,21 @@ class ReviewRegressionTests(unittest.TestCase):
         # preflight --t3-db honors explicit DB path and reports checkedWorkspace
         create_fixture_t3_db(self.t3_db, threads=[])
         r_pre = subprocess.run(
-            [sys.executable, "-I", str(CLI_ENTRY), "preflight", "--root", str(app_dir), "--t3-db", str(self.t3_db), "--json"],
-            capture_output=True, text=True, cwd=str(sub_dir), timeout=20,
+            [
+                sys.executable,
+                "-I",
+                str(CLI_ENTRY),
+                "preflight",
+                "--root",
+                str(app_dir),
+                "--t3-db",
+                str(self.t3_db),
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            cwd=str(sub_dir),
+            timeout=20,
         )
         self.assertEqual(r_pre.returncode, 0, r_pre.stderr)
         pre = json.loads(r_pre.stdout)
@@ -495,7 +682,11 @@ class ReviewRegressionTests(unittest.TestCase):
         for pname, pmeta in scaffold.MAIL_MCP_PRESETS.items():
             self.assertNotIn("`", pmeta["label"], f"preset {pname} label should not contain backticks")
         g_deny = scaffold.build_mail_deny_rules("google_gmail", allow_drafts=False)
-        for tool in ("mcp__google-gmail__create_filter", "mcp__google-gmail__create_label", "mcp__google-gmail__update_label"):
+        for tool in (
+            "mcp__google-gmail__create_filter",
+            "mcp__google-gmail__create_label",
+            "mcp__google-gmail__update_label",
+        ):
             self.assertIn(tool, g_deny)
 
         scaffold.wire_bot(self.root, slug="emails", mcp_provider="claude_ai_gmail", allow_drafts=True)
@@ -512,7 +703,10 @@ class ReviewRegressionTests(unittest.TestCase):
         env_other = {**os.environ, "T3PO_ROOT": str(self.root)}
         r_b = subprocess.run(
             [sys.executable, "-I", str(ws_b / "bin" / "t3po.py"), "preflight", "--json"],
-            capture_output=True, text=True, env=env_other, timeout=20,
+            capture_output=True,
+            text=True,
+            env=env_other,
+            timeout=20,
         )
         self.assertEqual(r_b.returncode, 0, r_b.stderr)
         self.assertEqual(Path(json.loads(r_b.stdout)["checkedWorkspace"]).resolve(), ws_b.resolve())

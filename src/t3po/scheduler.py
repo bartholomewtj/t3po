@@ -6,6 +6,7 @@ Supports:
   - Linux: `systemd --user` timers (`~/.config/systemd/user/t3po-<ws>-<job>.{service,timer}`) with `cron` fallback
   - `t3-only` mode: skips OS jobs cleanly and returns the equivalent T3 scheduled task definitions.
 """
+
 from __future__ import annotations
 
 import datetime as dt
@@ -20,7 +21,8 @@ import xml.sax.saxutils as xmlutil
 from pathlib import Path
 from typing import Any
 
-from .config import load_config, now_local, router_slug as cfg_router_slug, router_state_dir
+from .config import load_config, now_local, router_state_dir
+from .config import router_slug as cfg_router_slug
 from .core import fmt_iso, fmt_utc, read_text, write_atomic
 
 
@@ -68,28 +70,32 @@ def planned_jobs(root: Path | str, cfg: dict[str, Any] | None = None) -> list[di
         tm = str(slot["time"])
         ttl = str(slot.get("title") or f"Digest {tm}")
         tag = tm.replace(":", "")
-        jobs.append({
-            "id": f"digest-{tag}",
-            "name": f"Digest-{tag}",
-            "kind": "daily",
-            "at": tm,
-            "args": ["-I", str(launcher), "digest-gate", "--slot", tm, "--title", ttl],
-            "description": f"t3po digest preflight gate ({tm})",
-        })
+        jobs.append(
+            {
+                "id": f"digest-{tag}",
+                "name": f"Digest-{tag}",
+                "kind": "daily",
+                "at": tm,
+                "args": ["-I", str(launcher), "digest-gate", "--slot", tm, "--title", ttl],
+                "description": f"t3po digest preflight gate ({tm})",
+            }
+        )
 
     for tm in dash_times:
         s = str(tm).strip()
         if not s:
             continue
         tag = s.replace(":", "")
-        jobs.append({
-            "id": f"dashboard-{tag}",
-            "name": f"Dashboard-{tag}",
-            "kind": "daily",
-            "at": s,
-            "args": ["-I", str(launcher), "dashboard", "--title", f"{c['router']['name']} dashboard"],
-            "description": f"t3po silent dashboard refresh ({s})",
-        })
+        jobs.append(
+            {
+                "id": f"dashboard-{tag}",
+                "name": f"Dashboard-{tag}",
+                "kind": "daily",
+                "at": s,
+                "args": ["-I", str(launcher), "dashboard", "--title", f"{c['router']['name']} dashboard"],
+                "description": f"t3po silent dashboard refresh ({s})",
+            }
+        )
     return jobs
 
 
@@ -100,6 +106,7 @@ def _split_hhmm(s: str) -> tuple[int, int]:
 
 # ---------- Pure platform generators (100% unit-testable on every OS) ----------
 
+
 def _ps_quote(s: str) -> str:
     return "'" + str(s).replace("'", "''") + "'"
 
@@ -107,7 +114,7 @@ def _ps_quote(s: str) -> str:
 def _win_arg_string(args: list[str]) -> str:
     out: list[str] = []
     for a in args:
-        if any(ch in a for ch in (' ', '"', '\t')):
+        if any(ch in a for ch in (" ", '"', "\t")):
             out.append('"' + a.replace('"', '\\"') + '"')
         else:
             out.append(a)
@@ -140,35 +147,49 @@ def render_windows_ps(
             tname = windows_task_name(ws_tag, j["name"])
             lines.append(f"$t = Get-ScheduledTask -TaskName {_ps_quote(tname)} -ErrorAction SilentlyContinue")
             if action == "remove":
-                lines.append(f"if ($t) {{ Unregister-ScheduledTask -TaskName {_ps_quote(tname)} -Confirm:$false; Write-Output 'Removed: {tname}' }}")
+                lines.append(
+                    f"if ($t) {{ Unregister-ScheduledTask -TaskName {_ps_quote(tname)} -Confirm:$false; Write-Output 'Removed: {tname}' }}"
+                )
             elif action == "disable":
-                lines.append(f"if ($t) {{ Disable-ScheduledTask -TaskName {_ps_quote(tname)} | Out-Null; Write-Output 'Disabled: {tname}' }}")
+                lines.append(
+                    f"if ($t) {{ Disable-ScheduledTask -TaskName {_ps_quote(tname)} | Out-Null; Write-Output 'Disabled: {tname}' }}"
+                )
             else:
-                lines.append(f"if ($t) {{ Enable-ScheduledTask -TaskName {_ps_quote(tname)} | Out-Null; Write-Output 'Enabled: {tname}' }}")
+                lines.append(
+                    f"if ($t) {{ Enable-ScheduledTask -TaskName {_ps_quote(tname)} | Out-Null; Write-Output 'Enabled: {tname}' }}"
+                )
         return "\n".join(lines) + "\n"
 
-    lines.extend([
-        "$userId = if ($env:USERDOMAIN) { \"$env:USERDOMAIN\\$env:USERNAME\" } else { $env:USERNAME }",
-        "$principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Limited",
-        "$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5)",
-    ])
+    lines.extend(
+        [
+            '$userId = if ($env:USERDOMAIN) { "$env:USERDOMAIN\\$env:USERNAME" } else { $env:USERNAME }',
+            "$principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Limited",
+            "$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5)",
+        ]
+    )
     for j in jobs:
         tname = windows_task_name(ws_tag, j["name"])
         arg_str = _win_arg_string(j["args"])
-        lines.append(f"$act = New-ScheduledTaskAction -Execute {_ps_quote(py_exe)} -Argument {_ps_quote(arg_str)} -WorkingDirectory {_ps_quote(str(r))}")
+        lines.append(
+            f"$act = New-ScheduledTaskAction -Execute {_ps_quote(py_exe)} -Argument {_ps_quote(arg_str)} -WorkingDirectory {_ps_quote(str(r))}"
+        )
         if j["kind"] == "interval":
             mins = int(j["minutes"])
-            lines.extend([
-                "$startAt = $now.AddMinutes(1)",
-                f"$trigs = @(New-ScheduledTaskTrigger -Once -At $startAt -RepetitionInterval (New-TimeSpan -Minutes {mins}))",
-            ])
+            lines.extend(
+                [
+                    "$startAt = $now.AddMinutes(1)",
+                    f"$trigs = @(New-ScheduledTaskTrigger -Once -At $startAt -RepetitionInterval (New-TimeSpan -Minutes {mins}))",
+                ]
+            )
         else:
             hh, mm = _split_hhmm(j["at"])
-            lines.extend([
-                f"$startAt = $now.Date.AddHours({hh}).AddMinutes({mm})",
-                "if ($startAt -le $now.AddMinutes(1)) { $startAt = $startAt.AddDays(1) }",
-                "$trigs = @(New-ScheduledTaskTrigger -Daily -At $startAt)",
-            ])
+            lines.extend(
+                [
+                    f"$startAt = $now.Date.AddHours({hh}).AddMinutes({mm})",
+                    "if ($startAt -le $now.AddMinutes(1)) { $startAt = $startAt.AddDays(1) }",
+                    "$trigs = @(New-ScheduledTaskTrigger -Daily -At $startAt)",
+                ]
+            )
         lines.append(
             f"Register-ScheduledTask -TaskName {_ps_quote(tname)} -Action $act -Trigger $trigs "
             f"-Principal $principal -Settings $settings -Description {_ps_quote(j['description'])} -Force | Out-Null"
@@ -219,7 +240,7 @@ def render_launchd_plists(root: Path | str, cfg: dict[str, Any]) -> dict[str, st
 
 
 def _systemd_quote(arg: str) -> str:
-    if any(ch in arg for ch in (' ', '"', "'", "\\")):
+    if any(ch in arg for ch in (" ", '"', "'", "\\")):
         return '"' + arg.replace("\\", "\\\\").replace('"', '\\"') + '"'
     return arg
 
@@ -324,6 +345,7 @@ def merge_crontab_text(existing: str, ws_tag: str, block: str | None) -> str:
 
 # ---------- Expected probes registration ----------
 
+
 def update_expected_probes(root: Path | str, cfg: dict[str, Any], *, remove: bool = False) -> Path:
     r = Path(root)
     rslug = cfg_router_slug(cfg)
@@ -346,6 +368,7 @@ def update_expected_probes(root: Path | str, cfg: dict[str, Any], *, remove: boo
 
 
 # ---------- Live platform executors ----------
+
 
 def _detect_backend(preferred: str = "auto") -> str:
     if preferred != "auto":
@@ -445,14 +468,18 @@ def parse_systemd_show(timer_text: str, svc_text: str = "") -> dict[str, Any]:
         if rc == 0:
             rc = 1
 
-    last_run = _parse_systemd_timestamp(sp.get("ExecMainExitTimestamp")) or _parse_systemd_timestamp(tp.get("LastTriggerUSec"))
+    last_run = _parse_systemd_timestamp(sp.get("ExecMainExitTimestamp")) or _parse_systemd_timestamp(
+        tp.get("LastTriggerUSec")
+    )
     out: dict[str, Any] = {"state": state, "lastTaskResult": rc}
     if last_run:
         out["lastRunTime"] = last_run
     return out
 
 
-def _query_macos_tasks(plists: dict[str, str], agents_dir: Path, uid: int, log_dir: Path | None = None) -> list[dict[str, Any]]:
+def _query_macos_tasks(
+    plists: dict[str, str], agents_dir: Path, uid: int, log_dir: Path | None = None
+) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for fname in plists:
         fp = agents_dir / fname
@@ -469,9 +496,7 @@ def _query_macos_tasks(plists: dict[str, str], agents_dir: Path, uid: int, log_d
         # Best-effort lastRunTime from the job's stdout/stderr log mtime (for stale-dispatch checks)
         if log_dir is not None and label.endswith(".dispatch"):
             mtimes = [
-                p.stat().st_mtime
-                for p in (log_dir / "dispatch.out.log", log_dir / "dispatch.err.log")
-                if p.is_file()
+                p.stat().st_mtime for p in (log_dir / "dispatch.out.log", log_dir / "dispatch.err.log") if p.is_file()
             ]
             if mtimes:
                 rec["lastRunTime"] = fmt_utc(dt.datetime.fromtimestamp(max(mtimes), tz=dt.timezone.utc))
@@ -498,7 +523,20 @@ def _query_systemd_tasks(timers: list[str], unit_dir: Path) -> list[dict[str, An
         )
         svc = tname[:-6] + ".service" if tname.endswith(".timer") else tname
         r_sshow = subprocess.run(
-            ["systemctl", "--user", "show", svc, "-p", "ActiveState", "-p", "Result", "-p", "ExecMainStatus", "-p", "ExecMainExitTimestamp"],
+            [
+                "systemctl",
+                "--user",
+                "show",
+                svc,
+                "-p",
+                "ActiveState",
+                "-p",
+                "Result",
+                "-p",
+                "ExecMainStatus",
+                "-p",
+                "ExecMainExitTimestamp",
+            ],
             capture_output=True,
             text=True,
             timeout=10,
@@ -534,12 +572,24 @@ def manage_scheduler(
     jobs = planned_jobs(r, cfg)
 
     if be == "windows":
-        ps_script = render_windows_ps(r, cfg, action=action if action in ("install", "enable", "disable", "remove") else "install")
+        ps_script = render_windows_ps(
+            r, cfg, action=action if action in ("install", "enable", "disable", "remove") else "install"
+        )
         if dry_run or action == "plan":
-            return {"mode": mode, "action": action, "backend": be, "dryRun": True, "workspaceTag": ws_tag, "jobs": jobs, "preview": ps_script}
+            return {
+                "mode": mode,
+                "action": action,
+                "backend": be,
+                "dryRun": True,
+                "workspaceTag": ws_tag,
+                "jobs": jobs,
+                "preview": ps_script,
+            }
         if action == "status":
             return {"mode": mode, "action": action, "backend": be, "tasks": query_windows_tasks(r, cfg)}
-        ps_exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+        ps_exe = os.path.join(
+            os.environ.get("SystemRoot", r"C:\Windows"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe"
+        )
         if not os.path.isfile(ps_exe):
             ps_exe = "powershell"
         res = subprocess.run(
@@ -561,10 +611,23 @@ def manage_scheduler(
         agents_dir = Path.home() / "Library" / "LaunchAgents"
         uid = os.getuid() if hasattr(os, "getuid") else 501
         if dry_run or action == "plan":
-            return {"mode": mode, "action": action, "backend": be, "dryRun": True, "targetDir": str(agents_dir), "files": list(plists.keys()), "preview": plists}
+            return {
+                "mode": mode,
+                "action": action,
+                "backend": be,
+                "dryRun": True,
+                "targetDir": str(agents_dir),
+                "files": list(plists.keys()),
+                "preview": plists,
+            }
         if action == "status":
             log_dir = router_state_dir(r, cfg) / "logs"
-            return {"mode": mode, "action": action, "backend": be, "tasks": _query_macos_tasks(plists, agents_dir, uid, log_dir=log_dir)}
+            return {
+                "mode": mode,
+                "action": action,
+                "backend": be,
+                "tasks": _query_macos_tasks(plists, agents_dir, uid, log_dir=log_dir),
+            }
         log_dir = router_state_dir(r, cfg) / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         agents_dir.mkdir(parents=True, exist_ok=True)
@@ -597,7 +660,15 @@ def manage_scheduler(
         unit_dir = Path.home() / ".config" / "systemd" / "user"
         timers = sorted(k for k in units if k.endswith(".timer"))
         if dry_run or action == "plan":
-            return {"mode": mode, "action": action, "backend": be, "dryRun": True, "targetDir": str(unit_dir), "files": list(units.keys()), "preview": units}
+            return {
+                "mode": mode,
+                "action": action,
+                "backend": be,
+                "dryRun": True,
+                "targetDir": str(unit_dir),
+                "files": list(units.keys()),
+                "preview": units,
+            }
         if action == "status":
             return {"mode": mode, "action": action, "backend": be, "tasks": _query_systemd_tasks(timers, unit_dir)}
         unit_dir.mkdir(parents=True, exist_ok=True)
@@ -626,12 +697,24 @@ def manage_scheduler(
     # cron fallback
     block = render_crontab_block(r, cfg)
     if dry_run or action == "plan":
-        return {"mode": mode, "action": action, "backend": "cron", "dryRun": True, "workspaceTag": ws_tag, "preview": block}
+        return {
+            "mode": mode,
+            "action": action,
+            "backend": "cron",
+            "dryRun": True,
+            "workspaceTag": ws_tag,
+            "preview": block,
+        }
     cur_res = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
     current = cur_res.stdout if cur_res.returncode == 0 else ""
     if action == "status":
         installed = f"# BEGIN t3po:{ws_tag}" in current
-        return {"mode": mode, "action": action, "backend": "cron", "tasks": [{"taskName": f"cron:{ws_tag}", "state": "ready" if installed else "missing"}]}
+        return {
+            "mode": mode,
+            "action": action,
+            "backend": "cron",
+            "tasks": [{"taskName": f"cron:{ws_tag}", "state": "ready" if installed else "missing"}],
+        }
     log_dir = router_state_dir(r, cfg) / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     new_tab = merge_crontab_text(current, ws_tag, block if action in ("install", "enable") else None)
@@ -646,7 +729,9 @@ def query_windows_tasks(root: Path | str, cfg: dict[str, Any]) -> list[dict[str,
     ws_tag = workspace_tag(root)
     prefix = f"t3po-{ws_tag}-"
     expected = [windows_task_name(ws_tag, j["name"]) for j in planned_jobs(root, cfg)]
-    ps_exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    ps_exe = os.path.join(
+        os.environ.get("SystemRoot", r"C:\Windows"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe"
+    )
     if not os.path.isfile(ps_exe):
         ps_exe = "powershell"
     script = (

@@ -1,4 +1,5 @@
 """Shared test fixtures for t3po tests (isolated temp workspaces + synthetic T3 statev2.sqlite)."""
+
 from __future__ import annotations
 
 import json
@@ -171,7 +172,13 @@ def create_fixture_t3_db(
         for pw in pending_webhooks or []:
             conn.execute(
                 "INSERT INTO scheduled_task_webhook_pending (delivery_id, task_id, coalesce_key, due_at, state) VALUES (?,?,?,?,?)",
-                (pw["delivery_id"], pw.get("task_id"), pw.get("coalesce_key"), pw.get("due_at"), pw.get("state", "pending")),
+                (
+                    pw["delivery_id"],
+                    pw.get("task_id"),
+                    pw.get("coalesce_key"),
+                    pw.get("due_at"),
+                    pw.get("state", "pending"),
+                ),
             )
         if workflow_runs is not None or workflow_steps is not None or workflow_waits is not None:
             conn.executescript(

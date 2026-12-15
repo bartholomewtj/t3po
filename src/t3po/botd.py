@@ -6,6 +6,7 @@ Provides:
   - `compute_tasks_drift` (task markdown header + prompt fence + W-WAKE parity)
   - `write_snapshot` / `snapshot_all_bots` (bounded/fenced `state/journal-auto.md` + Claude Code hook output)
 """
+
 from __future__ import annotations
 
 import datetime as dt
@@ -18,7 +19,8 @@ from pathlib import Path
 from typing import Any
 
 from . import bus, t3db
-from .config import load_config, now_local, router_slug as cfg_router_slug, router_state_dir
+from .config import load_config, now_local, router_state_dir
+from .config import router_slug as cfg_router_slug
 from .core import (
     BOT_SLUG_RE,
     flag,
@@ -55,11 +57,16 @@ def _clip(s: str, n: int) -> str:
 
 # ---------- settle-seen persistence ----------
 
-def load_settle_seen(root: Path | str, state_dir: Path | None = None, cfg: dict[str, Any] | None = None) -> dict[str, str]:
+
+def load_settle_seen(
+    root: Path | str, state_dir: Path | None = None, cfg: dict[str, Any] | None = None
+) -> dict[str, str]:
     d = state_dir if state_dir is not None else router_state_dir(root, cfg)
     try:
         raw = json.loads(read_text(d / SETTLE_SEEN))
-        return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(raw, dict) else {}
+        return (
+            {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(raw, dict) else {}
+        )
     except (OSError, ValueError):
         return {}
 
@@ -89,6 +96,7 @@ def record_settle_seen(
 
 
 # ---------- inbox & size scans ----------
+
 
 def _open_bus_ro(root: Path) -> tuple[sqlite3.Connection | None, str]:
     p = bus.db_path(root)
@@ -173,6 +181,7 @@ def scan_size_warnings(root: Path, reg: list[dict[str, str]], cfg: dict[str, Any
 
 
 # ---------- tasks drift ----------
+
 
 def parse_days(tok: str) -> tuple[int, ...] | None:
     t = tok.strip().lower()
@@ -419,37 +428,47 @@ def compute_tasks_drift(
             claimed_ids.add(tid_task)
             live = live_by_id.get(tid_task)
             if live is None:
-                items.append({"file": rel, "kind": "missing_live", "detail": f"scheduledTaskId {tid_task} not in T3 DB"})
+                items.append(
+                    {"file": rel, "kind": "missing_live", "detail": f"scheduledTaskId {tid_task} not in T3 DB"}
+                )
                 continue
             want_enabled = status == "active"
             if bool(live.get("enabled")) != want_enabled:
-                items.append({
-                    "file": rel,
-                    "kind": "enabled",
-                    "detail": f"file status={status} vs live enabled={bool(live.get('enabled'))}",
-                })
+                items.append(
+                    {
+                        "file": rel,
+                        "kind": "enabled",
+                        "detail": f"file status={status} vs live enabled={bool(live.get('enabled'))}",
+                    }
+                )
             if parsed["title"] and live.get("title") != parsed["title"]:
-                items.append({
-                    "file": rel,
-                    "kind": "title",
-                    "detail": f"file title {parsed['title']!r} vs live {live.get('title')!r}",
-                })
+                items.append(
+                    {
+                        "file": rel,
+                        "kind": "title",
+                        "detail": f"file title {parsed['title']!r} vs live {live.get('title')!r}",
+                    }
+                )
             expected_tid = folder_tid.get(folder.lower())
             if expected_tid and (live.get("thread_id") or "") != expected_tid:
-                items.append({
-                    "file": rel,
-                    "kind": "thread",
-                    "detail": f"bound to thread {live.get('thread_id') or 'UNBOUND'} instead of {expected_tid}",
-                })
+                items.append(
+                    {
+                        "file": rel,
+                        "kind": "thread",
+                        "detail": f"bound to thread {live.get('thread_id') or 'UNBOUND'} instead of {expected_tid}",
+                    }
+                )
             ls_kind, ls_val = live_schedule(live.get("schedule") or {})
             if ls_kind != "ok":
                 items.append({"file": rel, "kind": "schedule", "detail": str(ls_val)})
             elif parsed["schedule"] is not None and ls_val != parsed["schedule"]:
-                items.append({
-                    "file": rel,
-                    "kind": "schedule",
-                    "detail": f"file schedule {parsed['schedule']} vs live {ls_val}",
-                })
+                items.append(
+                    {
+                        "file": rel,
+                        "kind": "schedule",
+                        "detail": f"file schedule {parsed['schedule']} vs live {ls_val}",
+                    }
+                )
             if parsed["prompt"] is not None and norm_prompt(live.get("prompt") or "") != parsed["prompt"]:
                 items.append({"file": rel, "kind": "prompt", "detail": "live prompt differs from ## Prompt block"})
             if parsed["id"].upper() == "W-WAKE":
@@ -462,16 +481,19 @@ def compute_tasks_drift(
             continue
         owner_folder = reg_threads.get(row.get("thread_id") or "")
         if owner_folder:
-            items.append({
-                "file": f"{owner_folder}/tasks/",
-                "kind": "extra_live",
-                "detail": f"live T3 task '{row.get('title')}' ({row['task_id']}) has no tasks/*.md file",
-            })
+            items.append(
+                {
+                    "file": f"{owner_folder}/tasks/",
+                    "kind": "extra_live",
+                    "detail": f"live T3 task '{row.get('title')}' ({row['task_id']}) has no tasks/*.md file",
+                }
+            )
 
     return {"dbConnected": True, "driftCount": len(items), "items": items}
 
 
 # ---------- collect & persist status ----------
+
 
 def collect_status(
     root: Path | str,
@@ -526,13 +548,15 @@ def collect_status(
     for task in t3_tasks:
         tasks_by_tid.setdefault(task.get("thread_id") or "", []).append(task)
         if task.get("enabled") and str(task.get("last_run_status") or "").lower() in ("failed", "error"):
-            failed_tasks.append({
-                "taskId": task["task_id"],
-                "title": task.get("title") or task["task_id"],
-                "threadId": task.get("thread_id"),
-                "lastRunAt": task.get("last_run_at"),
-                "lastRunError": task.get("last_run_error") or "failed",
-            })
+            failed_tasks.append(
+                {
+                    "taskId": task["task_id"],
+                    "title": task.get("title") or task["task_id"],
+                    "threadId": task.get("thread_id"),
+                    "lastRunAt": task.get("last_run_at"),
+                    "lastRunError": task.get("last_run_error") or "failed",
+                }
+            )
 
     pending_by_bot, stale_inboxes, bus_err = scan_bus_inboxes(r, reg, now=t, stale_minutes=stale_minutes)
     size_warnings = scan_size_warnings(r, reg, cfg)
@@ -543,34 +567,41 @@ def collect_status(
         folder = row["folder"]
         tid = row["threadId"]
         meta = t3_threads.get(tid, {})
-        st = meta.get("status", "unknown" if db_connected else "unknown")
+        st = meta.get("status", "unknown")
         if tid:
             thread_status[tid] = st
         btasks = tasks_by_tid.get(tid, [])
         bfailed = [
-            {"taskId": x["task_id"], "title": x.get("title"), "lastRunAt": x.get("last_run_at"), "lastRunError": x.get("last_run_error")}
+            {
+                "taskId": x["task_id"],
+                "title": x.get("title"),
+                "lastRunAt": x.get("last_run_at"),
+                "lastRunError": x.get("last_run_error"),
+            }
             for x in btasks
             if x.get("enabled") and str(x.get("last_run_status") or "").lower() in ("failed", "error")
         ]
-        bots_out.append({
-            "name": row["name"],
-            "folder": folder,
-            "threadId": tid,
-            "projectId": meta.get("projectId") or ((cfg.get("bots") or {}).get(folder, {}).get("project_id") or ""),
-            "model": meta.get("model") or row.get("model") or "",
-            "status": st,
-            "requestedAt": meta.get("requestedAt"),
-            "completedAt": meta.get("completedAt"),
-            "updatedAt": meta.get("updatedAt"),
-            "settled": bool(meta.get("settled")),
-            "settledAt": meta.get("settledAt"),
-            "pinned": bool(meta.get("pinned")),
-            "snoozed": bool(meta.get("snoozed")),
-            "pendingRequests": int(meta.get("pendingRequests", 0)),
-            "pendingInbox": pending_by_bot.get(folder.lower(), []),
-            "failedTasks": bfailed,
-            "taskCount": len(btasks),
-        })
+        bots_out.append(
+            {
+                "name": row["name"],
+                "folder": folder,
+                "threadId": tid,
+                "projectId": meta.get("projectId") or ((cfg.get("bots") or {}).get(folder, {}).get("project_id") or ""),
+                "model": meta.get("model") or row.get("model") or "",
+                "status": st,
+                "requestedAt": meta.get("requestedAt"),
+                "completedAt": meta.get("completedAt"),
+                "updatedAt": meta.get("updatedAt"),
+                "settled": bool(meta.get("settled")),
+                "settledAt": meta.get("settledAt"),
+                "pinned": bool(meta.get("pinned")),
+                "snoozed": bool(meta.get("snoozed")),
+                "pendingRequests": int(meta.get("pendingRequests", 0)),
+                "pendingInbox": pending_by_bot.get(folder.lower(), []),
+                "failedTasks": bfailed,
+                "taskCount": len(btasks),
+            }
+        )
 
     from . import dispatch as _dispatch
 
@@ -623,6 +654,7 @@ def persist_status(
 
 # ---------- settle candidates (fail-closed) ----------
 
+
 def _handoffs_to_router(root: Path, cfg: dict[str, Any]) -> tuple[dict[str, list[dict[str, Any]]], str]:
     rslug = cfg_router_slug(cfg)
     conn, err = _open_bus_ro(root)
@@ -645,14 +677,16 @@ def _handoffs_to_router(root: Path, cfg: dict[str, Any]) -> tuple[dict[str, list
         frm = str(row["from_bot"] or "").lower()
         if not frm:
             continue
-        out.setdefault(frm, []).append({
-            "id": row["id"],
-            "from": frm,
-            "created": row["created_at"] or "",
-            "ownerView": bool(row["owner_view"]),
-            "needsOwner": bool(row["needs_owner"]),
-            "resolved": row["status"] in ("acked", "blocked", "dead"),
-        })
+        out.setdefault(frm, []).append(
+            {
+                "id": row["id"],
+                "from": frm,
+                "created": row["created_at"] or "",
+                "ownerView": bool(row["owner_view"]),
+                "needsOwner": bool(row["needs_owner"]),
+                "resolved": row["status"] in ("acked", "blocked", "dead"),
+            }
+        )
     return out, ""
 
 
@@ -715,11 +749,7 @@ def compute_settle_candidates(
         current_ids: list[str] = []
         for ho in mine:
             ho_ts = parse_iso_utc(ho.get("created"))
-            current = (
-                run_start is None
-                or ho_ts is None
-                or (run_start - ho_ts).total_seconds() <= HANDOFF_RUN_SLACK_S
-            )
+            current = run_start is None or ho_ts is None or (run_start - ho_ts).total_seconds() <= HANDOFF_RUN_SLACK_S
             if current:
                 current_ids.append(str(ho.get("id") or "?"))
             need_view = flag(ho.get("ownerView"))
@@ -745,15 +775,17 @@ def compute_settle_candidates(
         else:
             reason = "quiet run, no message to router"
         m = msgs.get(tid)
-        candidates.append({
-            "name": b["name"],
-            "folder": b["folder"],
-            "threadId": tid,
-            "idleMinutes": idle_min,
-            "reason": reason,
-            "lastMessage": m["text"] if m else None,
-            "clipped": bool(m.get("clipped")) if m else True,
-        })
+        candidates.append(
+            {
+                "name": b["name"],
+                "folder": b["folder"],
+                "threadId": tid,
+                "idleMinutes": idle_min,
+                "reason": reason,
+                "lastMessage": m["text"] if m else None,
+                "clipped": bool(m.get("clipped")) if m else True,
+            }
+        )
     return candidates
 
 
@@ -770,16 +802,19 @@ def clip_journal_lines(text: str, *, head: int = JOURNAL_HOOK_HEAD, tail: int = 
     if len(lines) <= head + tail:
         return "\n".join(lines)
     omitted = len(lines) - head - tail
-    return "\n".join([
-        *lines[:head],
-        f"... ({omitted} middle line(s) omitted; trim state/journal.md <= 40 lines) ...",
-        *lines[-tail:],
-    ])
+    return "\n".join(
+        [
+            *lines[:head],
+            f"... ({omitted} middle line(s) omitted; trim state/journal.md <= 40 lines) ...",
+            *lines[-tail:],
+        ]
+    )
 
 
 def _sync_memlog_best_effort(root: Path, slug: str, *, t3_db: Path | None = None) -> None:
     try:
         from . import memlog as _memlog
+
         _memlog.sync_bot(root, slug, t3_db=t3_db)
     except Exception:  # noqa: BLE001
         pass
@@ -788,6 +823,7 @@ def _sync_memlog_best_effort(root: Path, slug: str, *, t3_db: Path | None = None
 def _memlog_l1_lines(root: Path, slug: str) -> list[str]:
     try:
         from . import memlog as _memlog
+
         launcher = root / "bin" / "t3po.py"
         if launcher.is_file():
             py_cmd = "python" if sys.platform == "win32" else "python3"
@@ -828,6 +864,7 @@ def write_snapshot(
     owner_name = str((cfg.get("owner") or {}).get("name") or "Owner").strip() or "Owner"
     try:
         from . import decisions as _decisions
+
         open_decs = _decisions.fetch_decisions(r, bot=slug) or []
         asked_lines = _decisions.snapshot_lines(r, slug, now=t, rows=open_decs)
         open_dec_cnt = len(open_decs)
@@ -884,7 +921,9 @@ def write_snapshot(
     }
     if hook_output:
         journal_p = state_dir / "journal.md"
-        journal_snippet = clip_journal_lines(read_text(journal_p)) if journal_p.is_file() else "(no state/journal.md yet)"
+        journal_snippet = (
+            clip_journal_lines(read_text(journal_p)) if journal_p.is_file() else "(no state/journal.md yet)"
+        )
         ctx = (
             f"t3po SessionStart snapshot for `{slug}`:\n"
             f"- Pending `now` bus items: {len(now_items)}\n"
@@ -901,7 +940,9 @@ def write_snapshot(
     return result
 
 
-def snapshot_all_bots(root: Path | str, *, now: dt.datetime | None = None, t3_db: Path | None = None) -> list[dict[str, Any]]:
+def snapshot_all_bots(
+    root: Path | str, *, now: dt.datetime | None = None, t3_db: Path | None = None
+) -> list[dict[str, Any]]:
     r = Path(root)
     reg = parse_registry(r / "registry.md")
     out: list[dict[str, Any]] = []

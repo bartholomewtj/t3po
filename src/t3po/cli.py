@@ -1,4 +1,5 @@
 """Unified CLI for t3po (`python -I <workspace>/bin/t3po.py <command>` or `t3po <command>`)."""
+
 from __future__ import annotations
 
 import argparse
@@ -10,7 +11,8 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__, botd, bus, dashboard, decisions, dispatch, memlog, platform_ops, scaffold, scheduler, tracker
-from .config import find_workspace_root, load_config, router_slug as cfg_router_slug, secrets_dir_for
+from .config import find_workspace_root, load_config, secrets_dir_for
+from .config import router_slug as cfg_router_slug
 from .core import ensure_utf8_stdio, flag, normalize_hhmm
 
 
@@ -81,7 +83,9 @@ def _parse_digest_slots(raw: str | None) -> list[dict[str, str]] | None:
 
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--root", default=argparse.SUPPRESS, help="Workspace folder (defaults to T3PO_ROOT or nearest config.json)")
+    common.add_argument(
+        "--root", default=argparse.SUPPRESS, help="Workspace folder (defaults to T3PO_ROOT or nearest config.json)"
+    )
     common.add_argument("--t3-db", default=argparse.SUPPRESS, help="Override path to T3 statev2.sqlite")
 
     ap = argparse.ArgumentParser(prog="t3po", description="t3po — Chief-of-Staff multi-bot engine for T3 Code")
@@ -96,7 +100,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre = sub.add_parser("preflight", parents=[common], help="Check Python, OS, timezone, and T3 Code prerequisites")
     p_pre.add_argument("--json", action="store_true")
 
-    p_doc = sub.add_parser("doctor", parents=[common], help="Audit workspace health, secrets, bus, drift, and scheduler")
+    p_doc = sub.add_parser(
+        "doctor", parents=[common], help="Audit workspace health, secrets, bus, drift, and scheduler"
+    )
     p_doc.add_argument("--json", action="store_true")
 
     # init / sync / upgrade
@@ -104,26 +110,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--owner", default="Owner", help="Your name (shown in policy and digests)")
     p_init.add_argument("--router-name", default="t3po", help="Display name for the router bot")
     p_init.add_argument("--router-slug", default="router", help="Folder slug for the router bot")
-    p_init.add_argument("--timezone", default="local", help="'local', IANA zone (e.g. America/New_York), or UTC offset (+10:00)")
+    p_init.add_argument(
+        "--timezone", default="local", help="'local', IANA zone (e.g. America/New_York), or UTC offset (+10:00)"
+    )
     p_init.add_argument("--scheduler-mode", choices=("os", "t3-only"), default="os")
     p_init.add_argument("--secrets-dir", default="", help="Directory outside workspace for webhook URL files")
     p_init.add_argument("--t3-env-id", default="", help="T3 environment ID for thread links")
-    p_init.add_argument("--no-shadow-default", action="store_true", help="Start newly added worker bots live instead of shadow mode")
+    p_init.add_argument(
+        "--no-shadow-default", action="store_true", help="Start newly added worker bots live instead of shadow mode"
+    )
     p_init.add_argument("--no-auto-settle", action="store_true", help="Disable auto-settling quiet worker threads")
     p_init.add_argument("--no-quiet-hours", action="store_true")
     p_init.add_argument("--quiet-from", default="22:00")
     p_init.add_argument("--quiet-until", default="07:00")
-    p_init.add_argument("--digest-slots", default=None, help="Comma-separated HH:MM (or HH:MM=Title) list, or 'none', e.g. '08:30,13:00,18:30'")
+    p_init.add_argument(
+        "--digest-slots",
+        default=None,
+        help="Comma-separated HH:MM (or HH:MM=Title) list, or 'none', e.g. '08:30,13:00,18:30'",
+    )
     p_init.add_argument("--health-time", default="07:30")
     p_init.add_argument("--concurrency-cap", type=int, default=2)
     p_init.add_argument("--force", action="store_true")
     p_init.add_argument("--json", action="store_true")
 
-    p_sync = sub.add_parser("sync", parents=[common], help="Regenerate managed bot files (AGENTS.md, CLAUDE.md, t3.json, settings, registry)")
+    p_sync = sub.add_parser(
+        "sync",
+        parents=[common],
+        help="Regenerate managed bot files (AGENTS.md, CLAUDE.md, t3.json, settings, registry)",
+    )
     p_sync.add_argument("--dry-run", action="store_true")
     p_sync.add_argument("--json", action="store_true")
 
-    p_upg = sub.add_parser("upgrade", parents=[common], help="Upgrade workspace launcher, shared FRAMEWORK.md/README.md, and managed files")
+    p_upg = sub.add_parser(
+        "upgrade", parents=[common], help="Upgrade workspace launcher, shared FRAMEWORK.md/README.md, and managed files"
+    )
     p_upg.add_argument("--engine-path", default="")
     p_upg.add_argument("--dry-run", action="store_true")
     p_upg.add_argument("--json", action="store_true")
@@ -139,42 +159,62 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--stay-quiet-when", default="")
     p_add.add_argument("--schedule", default="")
     p_add.add_argument("--shadow", default="", help="yes|no (defaults to config policy.shadow_mode_default)")
-    p_add.add_argument("--deny", action="append", default=[], help="Extra Claude Code permissions.deny pattern (repeatable)")
+    p_add.add_argument(
+        "--deny", action="append", default=[], help="Extra Claude Code permissions.deny pattern (repeatable)"
+    )
     p_add.add_argument("--model", default="")
     p_add.add_argument("--use-tracker", action="store_true", help="Include state/tracker.md + HTML tracker script")
     p_add.add_argument("--email-address", default="")
-    p_add.add_argument("--mcp-provider", choices=("claude_ai_gmail", "google_gmail", "local_gmail", "custom", "none"), default="claude_ai_gmail")
+    p_add.add_argument(
+        "--mcp-provider",
+        choices=("claude_ai_gmail", "google_gmail", "local_gmail", "custom", "none"),
+        default="claude_ai_gmail",
+    )
     p_add.add_argument("--custom-mcp-prefix", default="")
     p_add.add_argument("--triage-rules", default="")
     p_add.add_argument("--allow-drafts", action="store_true")
     p_add.add_argument("--force", action="store_true")
     p_add.add_argument("--json", action="store_true")
 
-    p_wire = sub.add_parser("wire-bot", parents=[common], help="Record live T3 projectId, threadId, model, status, shadow, mail MCP, or task IDs")
+    p_wire = sub.add_parser(
+        "wire-bot",
+        parents=[common],
+        help="Record live T3 projectId, threadId, model, status, shadow, mail MCP, or task IDs",
+    )
     p_wire.add_argument("--slug", required=True)
     p_wire.add_argument("--project-id", default=None)
     p_wire.add_argument("--thread-id", default=None)
     p_wire.add_argument("--model", default=None)
     p_wire.add_argument("--status", default=None)
     p_wire.add_argument("--shadow", default=None, help="yes|no")
-    p_wire.add_argument("--mcp-provider", choices=("claude_ai_gmail", "google_gmail", "local_gmail", "custom", "none"), default=None)
+    p_wire.add_argument(
+        "--mcp-provider", choices=("claude_ai_gmail", "google_gmail", "local_gmail", "custom", "none"), default=None
+    )
     p_wire.add_argument("--custom-mcp-prefix", default=None)
     p_wire.add_argument("--allow-drafts", default=None, help="yes|no")
     p_wire.add_argument("--wwake-task-id", default=None)
     p_wire.add_argument("--task-id", action="append", default=[], help="TASK_CODE=scheduledTaskId (repeatable)")
     p_wire.add_argument("--json", action="store_true")
 
-    p_rem = sub.add_parser("remove-bot", parents=[common], help="Archive a worker bot folder and remove it from active config/registry")
+    p_rem = sub.add_parser(
+        "remove-bot", parents=[common], help="Archive a worker bot folder and remove it from active config/registry"
+    )
     p_rem.add_argument("--slug", required=True)
     p_rem.add_argument("--json", action="store_true")
 
     # secret
-    p_sec = sub.add_parser("secret", parents=[common], help="Manage webhook secret files outside the workspace (never printed)")
+    p_sec = sub.add_parser(
+        "secret", parents=[common], help="Manage webhook secret files outside the workspace (never printed)"
+    )
     sec_sub = p_sec.add_subparsers(dest="sec_cmd", required=True)
     p_sw = sec_sub.add_parser("set-wake", parents=[common], help="Store a bot's W-WAKE webhook URL safely from stdin")
     p_sw.add_argument("--bot", required=True)
-    p_sw.add_argument("--stdin", action="store_true", required=True, help="Read URL from stdin so it never appears in process args")
-    p_sc = sec_sub.add_parser("check", parents=[common], help="Check which bots have webhook URL secret files present (prints boolean only)")
+    p_sw.add_argument(
+        "--stdin", action="store_true", required=True, help="Read URL from stdin so it never appears in process args"
+    )
+    p_sc = sec_sub.add_parser(
+        "check", parents=[common], help="Check which bots have webhook URL secret files present (prints boolean only)"
+    )
     p_sc.add_argument("--json", action="store_true")
 
     # bus
@@ -226,18 +266,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_bdd.add_argument("--reason", required=True)
     p_bdd.add_argument("--json", action="store_true")
 
-    p_brs = bus_sub.add_parser("record-settled", parents=[common], help="Record settled quiet worker bots for the next digest")
+    p_brs = bus_sub.add_parser(
+        "record-settled", parents=[common], help="Record settled quiet worker bots for the next digest"
+    )
     p_brs.add_argument("--bots", required=True)
     p_brs.add_argument("--json", action="store_true")
 
-    p_bdc = bus_sub.add_parser("digest-commit", parents=[common], help="Commit delivered digest rows and append monthly log")
+    p_bdc = bus_sub.add_parser(
+        "digest-commit", parents=[common], help="Commit delivered digest rows and append monthly log"
+    )
     p_bdc.add_argument("--slot", required=True)
     p_bdc.add_argument("--items", default=None)
     p_bdc.add_argument("--ids", default=None)
     p_bdc.add_argument("--all-before", default=None)
     p_bdc.add_argument("--json", action="store_true")
 
-    p_bar = bus_sub.add_parser("archive", parents=[common], help="Dry-run or apply monthly archival of old acked/dead rows")
+    p_bar = bus_sub.add_parser(
+        "archive", parents=[common], help="Dry-run or apply monthly archival of old acked/dead rows"
+    )
     p_bar.add_argument("--days", type=int, default=30)
     p_bar.add_argument("--wake-log-days", type=int, default=60)
     p_bar.add_argument("--apply", action="store_true")
@@ -247,7 +293,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_bst.add_argument("--json", action="store_true")
 
     # bus decision
-    p_bdec = bus_sub.add_parser("decision", parents=[common], help="Owner decisions: add, answer, outcome, withdraw, list, brief, view")
+    p_bdec = bus_sub.add_parser(
+        "decision", parents=[common], help="Owner decisions: add, answer, outcome, withdraw, list, brief, view"
+    )
     dec_sub = p_bdec.add_subparsers(dest="dec_cmd", required=True)
 
     p_da = dec_sub.add_parser("add", parents=[common], help="Save a decision question BEFORE showing a card")
@@ -297,26 +345,38 @@ def build_parser() -> argparse.ArgumentParser:
     dec_sub.add_parser("view", parents=[common], help="Rewrite shared/pending-decisions.md from bus.sqlite")
 
     # decision-hook (fail-open Claude Code UserPromptSubmit hook)
-    p_dh = sub.add_parser("decision-hook", parents=[common], help="Fail-open UserPromptSubmit hook printing open decisions")
+    p_dh = sub.add_parser(
+        "decision-hook", parents=[common], help="Fail-open UserPromptSubmit hook printing open decisions"
+    )
     p_dh.add_argument("--bot", required=True)
 
     # botd
-    p_botd = sub.add_parser("botd", parents=[common], help="Deterministic local status, drift, settle, and snapshot commands")
+    p_botd = sub.add_parser(
+        "botd", parents=[common], help="Deterministic local status, drift, settle, and snapshot commands"
+    )
     botd_sub = p_botd.add_subparsers(dest="botd_cmd", required=True)
 
-    p_st = botd_sub.add_parser("status", parents=[common], help="Collect live T3 + bus status, persist JSON, and refresh snapshots")
+    p_st = botd_sub.add_parser(
+        "status", parents=[common], help="Collect live T3 + bus status, persist JSON, and refresh snapshots"
+    )
     p_st.add_argument("--no-write", action="store_true")
     p_st.add_argument("--json", action="store_true")
 
-    p_ci = botd_sub.add_parser("check-inboxes", parents=[common], help="Report stale bus items and failed scheduled tasks")
+    p_ci = botd_sub.add_parser(
+        "check-inboxes", parents=[common], help="Report stale bus items and failed scheduled tasks"
+    )
     p_ci.add_argument("--stale-minutes", type=int, default=120)
     p_ci.add_argument("--json", action="store_true")
 
-    p_sc2 = botd_sub.add_parser("settle-candidates", parents=[common], help="Fail-closed list of idle worker threads safe to settle")
+    p_sc2 = botd_sub.add_parser(
+        "settle-candidates", parents=[common], help="Fail-closed list of idle worker threads safe to settle"
+    )
     p_sc2.add_argument("--min-idle-minutes", type=int, default=None)
     p_sc2.add_argument("--json", action="store_true")
 
-    p_td = botd_sub.add_parser("tasks-drift", parents=[common], help="Compare tasks/*.md against live T3 scheduled_tasks")
+    p_td = botd_sub.add_parser(
+        "tasks-drift", parents=[common], help="Compare tasks/*.md against live T3 scheduled_tasks"
+    )
     p_td.add_argument("--json", action="store_true")
 
     p_sn = botd_sub.add_parser("snapshot", parents=[common], help="Generate <bot>/state/journal-auto.md")
@@ -325,7 +385,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_sn.add_argument("--no-sync", action="store_true", help="Skip memlog sync")
     p_sn.add_argument("--json", action="store_true")
 
-    p_sna = botd_sub.add_parser("snapshot-all", parents=[common], help="Refresh journal-auto.md for all registered bots")
+    p_sna = botd_sub.add_parser(
+        "snapshot-all", parents=[common], help="Refresh journal-auto.md for all registered bots"
+    )
     p_sna.add_argument("--json", action="store_true")
 
     # dispatch / digest-gate / health-gate
@@ -345,7 +407,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_hg.add_argument("--json", action="store_true")
 
     # dashboard / tracker
-    p_dash = sub.add_parser("dashboard", parents=[common], help="Refresh status and render full dashboard or lean digest HTML")
+    p_dash = sub.add_parser(
+        "dashboard", parents=[common], help="Refresh status and render full dashboard or lean digest HTML"
+    )
     p_dash.add_argument("--title", default="")
     p_dash.add_argument("--view", choices=("full", "digest"), default="full")
     p_dash.add_argument("--slot", default="")
@@ -361,19 +425,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--title", default=None)
 
     # log (per-bot L2 immutable event log + FTS5/SQL search)
-    p_log = sub.add_parser("log", parents=[common], help="Per-bot isolated event log (L2) sync, describe, FTS5 search, read, and read-only SQL")
+    p_log = sub.add_parser(
+        "log",
+        parents=[common],
+        help="Per-bot isolated event log (L2) sync, describe, FTS5 search, read, and read-only SQL",
+    )
     log_sub = p_log.add_subparsers(dest="log_cmd", required=True)
 
-    p_lsy = log_sub.add_parser("sync", parents=[common], help="Incrementally sync T3/bus/probe/archive history into per-bot events.sqlite")
+    p_lsy = log_sub.add_parser(
+        "sync", parents=[common], help="Incrementally sync T3/bus/probe/archive history into per-bot events.sqlite"
+    )
     p_lsy.add_argument("--bot", default="")
     p_lsy.add_argument("--all", action="store_true")
     p_lsy.add_argument("--json", action="store_true")
 
-    p_lds = log_sub.add_parser("describe", parents=[common], help="Show event counts, sources, types, schema, and date range")
+    p_lds = log_sub.add_parser(
+        "describe", parents=[common], help="Show event counts, sources, types, schema, and date range"
+    )
     p_lds.add_argument("--bot", default="")
     p_lds.add_argument("--json", action="store_true")
 
-    p_lse = log_sub.add_parser("search", parents=[common], help="Full-text FTS5 search over a bot's immutable event log")
+    p_lse = log_sub.add_parser(
+        "search", parents=[common], help="Full-text FTS5 search over a bot's immutable event log"
+    )
     p_lse.add_argument("query")
     p_lse.add_argument("--bot", default="")
     p_lse.add_argument("--source", default="")
@@ -384,7 +458,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_lse.add_argument("--raw-fts", action="store_true")
     p_lse.add_argument("--json", action="store_true")
 
-    p_lrd = log_sub.add_parser("read", parents=[common], help="Read verbatim events by run_id, seq window, or recent count")
+    p_lrd = log_sub.add_parser(
+        "read", parents=[common], help="Read verbatim events by run_id, seq window, or recent count"
+    )
     p_lrd.add_argument("--bot", default="")
     p_lrd.add_argument("--run", dest="run_id", default="")
     p_lrd.add_argument("--seq", type=int, default=None)
@@ -393,14 +469,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_lrd.add_argument("--source", default="")
     p_lrd.add_argument("--json", action="store_true")
 
-    p_lqu = log_sub.add_parser("query", parents=[common], help="Run a strictly read-only SQL SELECT on a bot's events.sqlite")
+    p_lqu = log_sub.add_parser(
+        "query", parents=[common], help="Run a strictly read-only SQL SELECT on a bot's events.sqlite"
+    )
     p_lqu.add_argument("sql")
     p_lqu.add_argument("--bot", default="")
     p_lqu.add_argument("--limit", type=int, default=50)
     p_lqu.add_argument("--json", action="store_true")
 
     # scheduler
-    p_sch = sub.add_parser("scheduler", parents=[common], help="Install, inspect, enable, disable, or remove OS background jobs")
+    p_sch = sub.add_parser(
+        "scheduler", parents=[common], help="Install, inspect, enable, disable, or remove OS background jobs"
+    )
     p_sch.add_argument("action", choices=("install", "enable", "disable", "remove", "status", "plan"))
     p_sch.add_argument("--dry-run", action="store_true")
     p_sch.add_argument("--backend", choices=("auto", "windows", "macos", "systemd", "cron"), default="auto")
@@ -440,9 +520,13 @@ def main(argv: list[str] | None = None) -> int:
             if a.json:
                 _print_json(res)
             else:
-                print(f"t3po v{res['engineVersion']} | Python {res['platform']['python']} (ok={res['pythonOk']}) | OS {res['platform']['platform']}")
+                print(
+                    f"t3po v{res['engineVersion']} | Python {res['platform']['python']} (ok={res['pythonOk']}) | OS {res['platform']['platform']}"
+                )
                 print(f"Local TZ: {res['localTimezone']['label']} ({res['localTimezone']['offset']})")
-                print(f"T3 DB: {res['t3DbPath']} (found={res['t3DbFound']}) | T3 running={res['platform']['t3_running']} | version={res['platform']['t3_version']}")
+                print(
+                    f"T3 DB: {res['t3DbPath']} (found={res['t3DbFound']}) | T3 running={res['platform']['t3_running']} | version={res['platform']['t3_version']}"
+                )
                 print(f"Default secrets dir: {res['defaultSecretsDir']}")
             return 0
 
@@ -452,7 +536,9 @@ def main(argv: list[str] | None = None) -> int:
                 _print_json(res)
             else:
                 print(f"Doctor ({res['root']}): {'OK' if res['ok'] else 'ISSUES FOUND'}")
-                print(f"  Bots: {res.get('botCount', 0)} | T3 DB: {res.get('t3Connected')} | Scheduler: {res.get('schedulerMode')} ({res.get('schedulerBackend')})")
+                print(
+                    f"  Bots: {res.get('botCount', 0)} | T3 DB: {res.get('t3Connected')} | Scheduler: {res.get('schedulerMode')} ({res.get('schedulerBackend')})"
+                )
                 for iss in res.get("issues") or []:
                     print(f"  - ISSUE: {iss}")
                 for w in res.get("sizeWarnings") or []:
@@ -497,7 +583,9 @@ def main(argv: list[str] | None = None) -> int:
                 for line in res["changes"]:
                     print(line)
                 c = res["counts"]
-                print(f"{'DRY RUN: ' if a.dry_run else ''}created {c['created']}, updated {c['updated']}, unchanged {c['unchanged']}")
+                print(
+                    f"{'DRY RUN: ' if a.dry_run else ''}created {c['created']}, updated {c['updated']}, unchanged {c['unchanged']}"
+                )
             return 0
 
         if a.cmd == "upgrade":
@@ -534,7 +622,9 @@ def main(argv: list[str] | None = None) -> int:
             if a.json:
                 _print_json(res)
             else:
-                print(f"Added bot '{res['name']}' ({res['slug']}, blueprint={res['blueprint']}, status={res['status']}, shadow={res['shadow']})")
+                print(
+                    f"Added bot '{res['name']}' ({res['slug']}, blueprint={res['blueprint']}, status={res['status']}, shadow={res['shadow']})"
+                )
             return 0
 
         if a.cmd == "wire-bot":
@@ -586,7 +676,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Saved wake URL secret for '{a.bot.lower()}' at {p} (value redacted)")
                 return 0
             if a.sec_cmd == "check":
-                res = {slug: (platform_ops.load_webhook_url(slug, sdir) is not None) for slug in sorted((cfg.get("bots") or {}))}
+                res = {
+                    slug: (platform_ops.load_webhook_url(slug, sdir) is not None)
+                    for slug in sorted(cfg.get("bots") or {})
+                }
                 if a.json:
                     _print_json({"secretsDir": str(sdir), "present": res})
                 else:
@@ -683,9 +776,9 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
 
             if a.bus_cmd == "digest-commit":
-                items = _parse_items(a.items) if a.items else None
+                digest_items = _parse_items(a.items) if a.items else None
                 ids = [x.strip() for x in a.ids.split(",") if x.strip()] if a.ids else None
-                res = bus.commit_digest(slot=a.slot, items=items, ids=ids, all_before=a.all_before, root=root)
+                res = bus.commit_digest(slot=a.slot, items=digest_items, ids=ids, all_before=a.all_before, root=root)
                 if a.json:
                     _print_json(res)
                 else:
@@ -697,7 +790,9 @@ def main(argv: list[str] | None = None) -> int:
                 if a.json:
                     _print_json(res)
                 else:
-                    print(f"{'APPLIED' if res['applied'] else 'DRY-RUN'}: {res['eligible_messages']} messages, {res['eligible_wake_log']} wake_log rows")
+                    print(
+                        f"{'APPLIED' if res['applied'] else 'DRY-RUN'}: {res['eligible_messages']} messages, {res['eligible_wake_log']} wake_log rows"
+                    )
                 return 0
 
             if a.bus_cmd == "stats":
@@ -705,7 +800,9 @@ def main(argv: list[str] | None = None) -> int:
                 if a.json:
                     _print_json(res)
                 else:
-                    print(f"Bus exists={res['exists']} | status={res['by_status']} | unsent_digest={res['unsent_digest']} | dead={res['dead']}")
+                    print(
+                        f"Bus exists={res['exists']} | status={res['by_status']} | unsent_digest={res['unsent_digest']} | dead={res['dead']}"
+                    )
                 return 0
 
             if a.bus_cmd == "decision":
@@ -784,7 +881,10 @@ def main(argv: list[str] | None = None) -> int:
                 if a.dec_cmd == "brief":
                     if not bot_slug:
                         raise bus.BusError("--bot <slug> is required when running outside a bot folder")
-                    print(decisions.brief_text(root, bot_slug) or f"No open or recently answered questions for {bot_slug}.")
+                    print(
+                        decisions.brief_text(root, bot_slug)
+                        or f"No open or recently answered questions for {bot_slug}."
+                    )
                     return 0
                 if not a.all and not bot_slug:
                     raise bus.BusError("--bot <slug> or --all is required when running outside a bot folder")
@@ -814,8 +914,12 @@ def main(argv: list[str] | None = None) -> int:
                     if not data["dbConnected"]:
                         print(f"WARNING: {data['dbError']}")
                     for b in data["bots"]:
-                        print(f"{b['name']:18} {b['status']:10} pending_now={len(b['pendingInbox'])} failed_tasks={len(b['failedTasks'])}")
-                    print(f"tasks-drift: {data['tasksDrift']['driftCount']} | size-warnings: {len(data['sizeWarnings'])}")
+                        print(
+                            f"{b['name']:18} {b['status']:10} pending_now={len(b['pendingInbox'])} failed_tasks={len(b['failedTasks'])}"
+                        )
+                    print(
+                        f"tasks-drift: {data['tasksDrift']['driftCount']} | size-warnings: {len(data['sizeWarnings'])}"
+                    )
                 return 0 if data["dbConnected"] else botd.DB_EXIT
 
             if a.botd_cmd == "check-inboxes":
@@ -830,7 +934,9 @@ def main(argv: list[str] | None = None) -> int:
                 if a.json:
                     _print_json(res)
                 else:
-                    print(f"stale={len(res['staleInboxes'])} failedTasks={len(res['failedTasks'])} drift={res['tasksDrift']}")
+                    print(
+                        f"stale={len(res['staleInboxes'])} failedTasks={len(res['failedTasks'])} drift={res['tasksDrift']}"
+                    )
                 return 0 if data["dbConnected"] else botd.DB_EXIT
 
             if a.botd_cmd == "settle-candidates":
@@ -848,7 +954,9 @@ def main(argv: list[str] | None = None) -> int:
                     if not cands:
                         print("No settle candidates.")
                     for c in cands:
-                        print(f"{c['name']} ({c['folder']}): idle {c['idleMinutes']}m — {c['reason']} (clipped={c['clipped']})")
+                        print(
+                            f"{c['name']} ({c['folder']}): idle {c['idleMinutes']}m — {c['reason']} (clipped={c['clipped']})"
+                        )
                 return 0
 
             if a.botd_cmd == "tasks-drift":
@@ -874,7 +982,9 @@ def main(argv: list[str] | None = None) -> int:
                 cwd_bot = memlog.detect_cwd_bot(root, cfg)
                 if cwd_bot is not None and cwd_bot != rslug and cwd_bot != a.bot.strip().lower():
                     raise memlog.MemlogError(f"worker folder {cwd_bot!r} cannot snapshot bot {a.bot!r}")
-                res = botd.write_snapshot(root, a.bot, hook_output=a.hook_output, sync_memlog=not a.no_sync, t3_db=t3_db)
+                res = botd.write_snapshot(
+                    root, a.bot, hook_output=a.hook_output, sync_memlog=not a.no_sync, t3_db=t3_db
+                )
                 if a.hook_output:
                     _print_json(res["hookJson"])
                 elif a.json:
@@ -889,11 +999,11 @@ def main(argv: list[str] | None = None) -> int:
                 cwd_bot = memlog.detect_cwd_bot(root, cfg)
                 if cwd_bot is not None and cwd_bot != rslug:
                     raise memlog.MemlogError(f"worker folder {cwd_bot!r} cannot run snapshot-all")
-                res = botd.snapshot_all_bots(root, t3_db=t3_db)
+                snaps = botd.snapshot_all_bots(root, t3_db=t3_db)
                 if a.json:
-                    _print_json(res)
+                    _print_json(snaps)
                 else:
-                    print(f"Refreshed {len(res)} snapshot(s)")
+                    print(f"Refreshed {len(snaps)} snapshot(s)")
                 return 0
 
         if a.cmd == "log":
@@ -904,13 +1014,15 @@ def main(argv: list[str] | None = None) -> int:
                     cwd_bot = memlog.detect_cwd_bot(root, cfg)
                     if cwd_bot is not None and cwd_bot != rslug:
                         raise memlog.MemlogError(f"worker folder {cwd_bot!r} cannot run --all; use --bot {cwd_bot}")
-                    res = memlog.sync_all(root, t3_db=t3_db)
+                    synced = memlog.sync_all(root, t3_db=t3_db)
                     if a.json:
-                        _print_json(res)
+                        _print_json(synced)
                     else:
-                        for item in res:
+                        for item in synced:
                             w = sum(item["written"].values())
-                            print(f"{item['bot']:15} | events={item['totals']['events']:5} | runs={item['totals']['runs']:4} | +{w} updated")
+                            print(
+                                f"{item['bot']:15} | events={item['totals']['events']:5} | runs={item['totals']['runs']:4} | +{w} updated"
+                            )
                 else:
                     slug = memlog.resolve_and_verify_bot(root, a.bot or None)
                     res = memlog.sync_bot(root, slug, t3_db=t3_db)
@@ -918,7 +1030,9 @@ def main(argv: list[str] | None = None) -> int:
                         _print_json(res)
                     else:
                         w = sum(res["written"].values())
-                        print(f"{res['bot']}: events={res['totals']['events']}, runs={res['totals']['runs']} (+{w} updated)")
+                        print(
+                            f"{res['bot']}: events={res['totals']['events']}, runs={res['totals']['runs']} (+{w} updated)"
+                        )
                 return 0
 
             slug = memlog.resolve_and_verify_bot(root, a.bot or None)
@@ -929,7 +1043,9 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     dr = res["dateRange"]
                     print(f"Event log for `{slug}` ({res['dbPath']})")
-                    print(f"  Total: {res['totalEvents']} events, {res['totalRuns']} runs | FTS5: {res['fts5Enabled']} | Last sync: {res['lastSyncAt']}")
+                    print(
+                        f"  Total: {res['totalEvents']} events, {res['totalRuns']} runs | FTS5: {res['fts5Enabled']} | Last sync: {res['lastSyncAt']}"
+                    )
                     print(f"  Span:  {dr['earliest'] or '?'} .. {dr['latest'] or '?'}")
                     print(f"  Sources: {res['bySource']}")
                     print(f"  Top types: {res['byEventType']}")

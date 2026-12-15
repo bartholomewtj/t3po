@@ -12,6 +12,7 @@ import random
 import secrets
 import sqlite3
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -399,6 +400,221 @@ def _refresh_snapshot_best_effort(bot_slug: str, root: Path) -> None:
         pass
 
 
+def _check_kind_and_priority(kind: str, priority: str) -> tuple[str, str]:
+    """Normalize `--kind` and `--priority`, rejecting values outside the allowed sets."""
+    k = (kind or "fyi").strip().lower()
+    if k not in VALID_KINDS:
+        raise BusError(f"invalid --kind: {kind!r}")
+    prio = (priority or "normal").strip().lower()
+    if prio not in VALID_PRIORITIES:
+        raise BusError(f"invalid --priority: {priority!r}")
+    return k, prio
+
+
+def _check_send_privileges(
+    frm: str,
+    k: str,
+    owner_approval: str | None,
+    recipe: str | None,
+    root: Path,
+    cfg: dict[str, Any],
+    cwd: Path | None,
+    trusted_internal: bool,
+) -> None:
+    """Enforce sender cwd, router-only approvals and settles, and probe-only recipes."""
+    rslug = cfg_router_slug(cfg)
+    verify_sender_cwd(frm, root=root, cfg=cfg, cwd=cwd, trusted_internal=trusted_internal)
+
+    if owner_approval is not None and owner_approval.strip():
+        if not trusted_internal and frm != rslug:
+            raise BusError(f"only the router ('{rslug}') may attach --approval")
+        verify_router_cwd("--approval", root=root, cfg=cfg, cwd=cwd, trusted_internal=trusted_internal)
+    if k == "settled":
+        verify_router_cwd("kind=settled", root=root, cfg=cfg, cwd=cwd, trusted_internal=trusted_internal)
+    if recipe is not None and recipe.strip():
+        if not trusted_internal or not frm.startswith("probe:"):
+            raise BusError("--recipe is reserved for local probes/gates")
+        if not RECIPE_RE.match(recipe.strip()):
+            raise BusError(f"invalid recipe id: {recipe!r}")
+
+
+def _check_single_line_headers(
+    subject: str,
+    headline: str | None,
+    deadline_at: str | None,
+    dedupe_key: str | None,
+    owner_approval: str | None,
+) -> None:
+    """Reject header fields that contain CR or LF."""
+    for field_name, val in (
+        ("subject", subject),
+        ("headline", headline),
+        ("deadline", deadline_at),
+        ("dedupe_key", dedupe_key),
+        ("approval", owner_approval),
+    ):
+        if bad_header_value(val):
+            raise BusError(f"{field_name} must be single-line (no CR/LF)")
+
+
+def _normalize_deadline(deadline_at: str | None) -> str | None:
+    """Return `--deadline` as a UTC timestamp, rejecting values that are not ISO-8601."""
+    if deadline_at:
+        dl_parsed = parse_iso(deadline_at)
+        if dl_parsed is None:
+            raise BusError(f"invalid ISO-8601 --deadline: {deadline_at!r}")
+        deadline_at = fmt_utc(dl_parsed)
+    return deadline_at
+
+
+def _not_before_iso(
+    not_before: str | None,
+    cfg: dict[str, Any],
+    t: dt.datetime,
+    now_iso: str,
+    wake_cls: str,
+    prio: str,
+    k: str,
+    owner_approval: str | None,
+) -> str:
+    """Pick when the message becomes deliverable: explicit `--not-before`, a coalesced `now` wake, or at once."""
+    sched_mode = str((cfg.get("scheduler") or {}).get("mode") or "os")
+    coalesce_s = 0 if sched_mode == "t3-only" else int((cfg.get("admission") or {}).get("coalesce_normal_sec", 60))
+    if not_before:
+        nb_dt = parse_iso(not_before)
+        if nb_dt is None:
+            raise BusError(f"invalid ISO-8601 --not-before: {not_before!r}")
+        nb_iso = fmt_utc(nb_dt)
+    elif wake_cls == "now":
+        if prio == "urgent" or k == "gate" or bool(owner_approval) or coalesce_s <= 0:
+            nb_iso = now_iso
+        else:
+            nb_iso = fmt_utc(t + dt.timedelta(seconds=coalesce_s))
+    else:
+        nb_iso = now_iso
+    return nb_iso
+
+
+@dataclass(frozen=True)
+class _Outgoing:
+    """A validated, cleaned message as it is merged into or inserted on the bus."""
+
+    frm: str
+    to: str
+    kind: str
+    wake_cls: str
+    prio: str
+    recipe: str | None
+    reply_to: str | None
+    needs_owner: bool
+    deadline_at: str | None
+    owner_view: bool
+    approval: str | None
+    shadow: bool
+    dedupe: str | None
+    not_before: str
+    subject: str
+    headline: str | None
+    body: str
+
+
+def _send_result(
+    msg_id: str, revision: int, deduped: bool, frm: str, to: str, kind: str, wake: str, prio: str, not_before: str
+) -> dict[str, Any]:
+    """Shape `send_message`'s return value."""
+    return {
+        "id": msg_id,
+        "revision": revision,
+        "deduped": deduped,
+        "from": frm,
+        "to": to,
+        "kind": kind,
+        "wake": wake,
+        "priority": prio,
+        "not_before": not_before,
+    }
+
+
+def _merge_into_pending_duplicate(c: sqlite3.Connection, m: _Outgoing) -> dict[str, Any] | None:
+    """Fold `m` into the newest still-pending message with its dedupe key; None when there is none."""
+    existing = c.execute(
+        """SELECT id, revision, priority, wake_class, kind, needs_owner, owner_view, not_before
+           FROM messages
+           WHERE to_bot = ? AND from_bot = ? AND dedupe_key = ? AND status = 'pending'
+           ORDER BY created_at DESC LIMIT 1""",
+        (m.to, m.frm, m.dedupe),
+    ).fetchone()
+    if existing is None:
+        return None
+    new_rev = int(existing["revision"]) + 1
+    merged_prio = m.prio if PRIO_RANK[m.prio] > PRIO_RANK[existing["priority"]] else existing["priority"]
+    merged_wake = m.wake_cls if WAKE_RANK[m.wake_cls] > WAKE_RANK[existing["wake_class"]] else existing["wake_class"]
+    merged_kind = m.kind if KIND_RANK[m.kind] > KIND_RANK[existing["kind"]] else existing["kind"]
+    merged_nb = min(m.not_before, existing["not_before"])
+    c.execute(
+        """UPDATE messages
+           SET kind = ?, wake_class = ?, priority = ?, recipe = COALESCE(?, recipe),
+               needs_owner = MAX(needs_owner, ?), deadline_at = COALESCE(?, deadline_at),
+               owner_view = MAX(owner_view, ?), owner_approval = COALESCE(?, owner_approval),
+               shadow = ?, revision = ?, not_before = ?, subject = ?,
+               headline = COALESCE(?, headline), body = ?
+           WHERE id = ?""",
+        (
+            merged_kind,
+            merged_wake,
+            merged_prio,
+            m.recipe,
+            int(bool(m.needs_owner)),
+            m.deadline_at,
+            int(bool(m.owner_view)),
+            m.approval,
+            int(bool(m.shadow)),
+            new_rev,
+            merged_nb,
+            m.subject,
+            m.headline,
+            m.body,
+            existing["id"],
+        ),
+    )
+    return _send_result(existing["id"], new_rev, True, m.frm, m.to, merged_kind, merged_wake, merged_prio, merged_nb)
+
+
+def _insert_message(c: sqlite3.Connection, m: _Outgoing, *, base_id: str, created_at: str) -> str:
+    """Insert `m` as a new pending revision-1 message under a free id derived from `base_id`; return the id."""
+    msg_id = _free_id(c, base_id)
+    c.execute(
+        """INSERT INTO messages (
+               id, created_at, from_bot, to_bot, kind, wake_class, priority,
+               recipe, reply_to, needs_owner, deadline_at, owner_view, owner_approval,
+               shadow, dedupe_key, revision, not_before, subject, headline, body, status
+           ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')""",
+        (
+            msg_id,
+            created_at,
+            m.frm,
+            m.to,
+            m.kind,
+            m.wake_cls,
+            m.prio,
+            m.recipe,
+            m.reply_to,
+            int(bool(m.needs_owner)),
+            m.deadline_at,
+            int(bool(m.owner_view)),
+            m.approval,
+            int(bool(m.shadow)),
+            m.dedupe,
+            1,
+            m.not_before,
+            m.subject,
+            m.headline,
+            m.body,
+        ),
+    )
+    return msg_id
+
+
 def send_message(
     *,
     from_bot: str,
@@ -435,42 +651,11 @@ def send_message(
 
     frm = check_from(from_bot)
     to = check_to(to_bot, r, cfg)
-    k = (kind or "fyi").strip().lower()
-    if k not in VALID_KINDS:
-        raise BusError(f"invalid --kind: {kind!r}")
-    prio = (priority or "normal").strip().lower()
-    if prio not in VALID_PRIORITIES:
-        raise BusError(f"invalid --priority: {priority!r}")
+    k, prio = _check_kind_and_priority(kind, priority)
 
-    verify_sender_cwd(frm, root=r, cfg=cfg, cwd=cwd, trusted_internal=trusted_internal)
-
-    if owner_approval is not None and owner_approval.strip():
-        if not trusted_internal and frm != rslug:
-            raise BusError(f"only the router ('{rslug}') may attach --approval")
-        verify_router_cwd("--approval", root=r, cfg=cfg, cwd=cwd, trusted_internal=trusted_internal)
-    if k == "settled":
-        verify_router_cwd("kind=settled", root=r, cfg=cfg, cwd=cwd, trusted_internal=trusted_internal)
-    if recipe is not None and recipe.strip():
-        if not trusted_internal or not frm.startswith("probe:"):
-            raise BusError("--recipe is reserved for local probes/gates")
-        if not RECIPE_RE.match(recipe.strip()):
-            raise BusError(f"invalid recipe id: {recipe!r}")
-
-    for field_name, val in (
-        ("subject", subject),
-        ("headline", headline),
-        ("deadline", deadline_at),
-        ("dedupe_key", dedupe_key),
-        ("approval", owner_approval),
-    ):
-        if bad_header_value(val):
-            raise BusError(f"{field_name} must be single-line (no CR/LF)")
-
-    if deadline_at:
-        dl_parsed = parse_iso(deadline_at)
-        if dl_parsed is None:
-            raise BusError(f"invalid ISO-8601 --deadline: {deadline_at!r}")
-        deadline_at = fmt_utc(dl_parsed)
+    _check_send_privileges(frm, k, owner_approval, recipe, r, cfg, cwd, trusted_internal)
+    _check_single_line_headers(subject, headline, deadline_at, dedupe_key, owner_approval)
+    deadline_at = _normalize_deadline(deadline_at)
 
     wake_cls = resolve_wake_class(
         wake,
@@ -482,20 +667,7 @@ def send_message(
         router_slug=rslug,
     )
 
-    sched_mode = str((cfg.get("scheduler") or {}).get("mode") or "os")
-    coalesce_s = 0 if sched_mode == "t3-only" else int((cfg.get("admission") or {}).get("coalesce_normal_sec", 60))
-    if not_before:
-        nb_dt = parse_iso(not_before)
-        if nb_dt is None:
-            raise BusError(f"invalid ISO-8601 --not-before: {not_before!r}")
-        nb_iso = fmt_utc(nb_dt)
-    elif wake_cls == "now":
-        if prio == "urgent" or k == "gate" or bool(owner_approval) or coalesce_s <= 0:
-            nb_iso = now_iso
-        else:
-            nb_iso = fmt_utc(t + dt.timedelta(seconds=coalesce_s))
-    else:
-        nb_iso = now_iso
+    nb_iso = _not_before_iso(not_before, cfg, t, now_iso, wake_cls, prio, k, owner_approval)
 
     clean_slug = sanitize_slug(slug)
     clean_subject = (subject or clean_slug.replace("-", " ")).strip()
@@ -503,6 +675,25 @@ def send_message(
     clean_approval = owner_approval.strip() if owner_approval and owner_approval.strip() else None
     clean_dedupe = dedupe_key.strip() if dedupe_key and dedupe_key.strip() else None
     clean_recipe = recipe.strip() if recipe and recipe.strip() else None
+    msg = _Outgoing(
+        frm=frm,
+        to=to,
+        kind=k,
+        wake_cls=wake_cls,
+        prio=prio,
+        recipe=clean_recipe,
+        reply_to=reply_to,
+        needs_owner=needs_owner,
+        deadline_at=deadline_at,
+        owner_view=owner_view,
+        approval=clean_approval,
+        shadow=shadow,
+        dedupe=clean_dedupe,
+        not_before=nb_iso,
+        subject=clean_subject,
+        headline=clean_headline,
+        body=body,
+    )
 
     own_conn = conn is None
     c = connect(db_path(r)) if own_conn else conn
@@ -514,94 +705,16 @@ def send_message(
 
         # Dedupe merges ONLY while existing row is still 'pending' (prevents ABA lost update).
         if clean_dedupe:
-            existing = c.execute(
-                """SELECT id, revision, priority, wake_class, kind, needs_owner, owner_view, not_before
-                   FROM messages
-                   WHERE to_bot = ? AND from_bot = ? AND dedupe_key = ? AND status = 'pending'
-                   ORDER BY created_at DESC LIMIT 1""",
-                (to, frm, clean_dedupe),
-            ).fetchone()
-            if existing is not None:
-                new_rev = int(existing["revision"]) + 1
-                merged_prio = prio if PRIO_RANK[prio] > PRIO_RANK[existing["priority"]] else existing["priority"]
-                merged_wake = (
-                    wake_cls if WAKE_RANK[wake_cls] > WAKE_RANK[existing["wake_class"]] else existing["wake_class"]
-                )
-                merged_kind = k if KIND_RANK[k] > KIND_RANK[existing["kind"]] else existing["kind"]
-                merged_nb = min(nb_iso, existing["not_before"])
-                c.execute(
-                    """UPDATE messages
-                       SET kind = ?, wake_class = ?, priority = ?, recipe = COALESCE(?, recipe),
-                           needs_owner = MAX(needs_owner, ?), deadline_at = COALESCE(?, deadline_at),
-                           owner_view = MAX(owner_view, ?), owner_approval = COALESCE(?, owner_approval),
-                           shadow = ?, revision = ?, not_before = ?, subject = ?,
-                           headline = COALESCE(?, headline), body = ?
-                       WHERE id = ?""",
-                    (
-                        merged_kind,
-                        merged_wake,
-                        merged_prio,
-                        clean_recipe,
-                        int(bool(needs_owner)),
-                        deadline_at,
-                        int(bool(owner_view)),
-                        clean_approval,
-                        int(bool(shadow)),
-                        new_rev,
-                        merged_nb,
-                        clean_subject,
-                        clean_headline,
-                        body,
-                        existing["id"],
-                    ),
-                )
+            merged = _merge_into_pending_duplicate(c, msg)
+            if merged is not None:
                 if own_conn:
                     c.execute("COMMIT")
-                if refresh_snapshot and merged_wake == "passive":
+                if refresh_snapshot and merged["wake"] == "passive":
                     _refresh_snapshot_best_effort(to, r)
-                return {
-                    "id": existing["id"],
-                    "revision": new_rev,
-                    "deduped": True,
-                    "from": frm,
-                    "to": to,
-                    "kind": merged_kind,
-                    "wake": merged_wake,
-                    "priority": merged_prio,
-                    "not_before": merged_nb,
-                }
+                return merged
 
         base_id = f"{t:%Y%m%d-%H%M%S}-{frm.replace(':', '-')}-to-{to}-{clean_slug}"
-        msg_id = _free_id(c, base_id)
-        c.execute(
-            """INSERT INTO messages (
-                   id, created_at, from_bot, to_bot, kind, wake_class, priority,
-                   recipe, reply_to, needs_owner, deadline_at, owner_view, owner_approval,
-                   shadow, dedupe_key, revision, not_before, subject, headline, body, status
-               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')""",
-            (
-                msg_id,
-                now_iso,
-                frm,
-                to,
-                k,
-                wake_cls,
-                prio,
-                clean_recipe,
-                reply_to,
-                int(bool(needs_owner)),
-                deadline_at,
-                int(bool(owner_view)),
-                clean_approval,
-                int(bool(shadow)),
-                clean_dedupe,
-                1,
-                nb_iso,
-                clean_subject,
-                clean_headline,
-                body,
-            ),
-        )
+        msg_id = _insert_message(c, msg, base_id=base_id, created_at=now_iso)
         if own_conn:
             c.execute("COMMIT")
     except BaseException:
@@ -618,17 +731,7 @@ def send_message(
     if refresh_snapshot and wake_cls == "passive":
         _refresh_snapshot_best_effort(to, r)
 
-    return {
-        "id": msg_id,
-        "revision": 1,
-        "deduped": False,
-        "from": frm,
-        "to": to,
-        "kind": k,
-        "wake": wake_cls,
-        "priority": prio,
-        "not_before": nb_iso,
-    }
+    return _send_result(msg_id, 1, False, frm, to, k, wake_cls, prio, nb_iso)
 
 
 def inbox_messages(

@@ -5,6 +5,7 @@ are committed to the repository. Supports an optional `T3PO_PRIVACY_DENYLIST` en
 (comma-separated case-insensitive substrings) for extra local pre-push sweeps without storing
 personal terms inside the public test suite.
 """
+
 from __future__ import annotations
 
 import os
@@ -19,11 +20,28 @@ _GENERIC_FORBIDDEN: list[tuple[str, re.Pattern[str]]] = [
     ("hardcoded-win-python", re.compile(r"C:\\Python\d+", re.I)),
     ("hardcoded-mac-user", re.compile(r"/Users/[A-Za-z0-9._-]+/")),
     ("hardcoded-linux-home", re.compile(r"/home/(?!user\b)[A-Za-z0-9._-]+/")),
-    ("personal-email-domain", re.compile(r"[A-Za-z0-9._%+-]+@(?:gmail|outlook|hotmail|yahoo|icloud|protonmail)\.com", re.I)),
-    ("secret-token-prefix", re.compile(r"\b(?:sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{16,})\b")),
+    (
+        "personal-email-domain",
+        re.compile(r"[A-Za-z0-9._%+-]+@(?:gmail|outlook|hotmail|yahoo|icloud|protonmail)\.com", re.I),
+    ),
+    (
+        "secret-token-prefix",
+        re.compile(r"\b(?:sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{16,})\b"),
+    ),
 ]
 
-_SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", ".venv", "venv", "dist", "build", ".eggs"}
+_SKIP_DIRS = {
+    ".git",
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    ".eggs",
+}
 _TEXT_EXTS = {".py", ".md", ".yml", ".yaml", ".toml", ".json", ".txt", ".sh", ".ps1", ".html", ".css", ""}
 
 

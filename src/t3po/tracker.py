@@ -1,4 +1,5 @@
 """Generic markdown-table to interactive HTML tracker renderer (Ledger style, zero CDN)."""
+
 from __future__ import annotations
 
 import datetime as dt
@@ -8,7 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from .core import read_text, unfenced_lines, write_atomic
-from .dashboard import CSS as BASE_CSS, SAFE_HREF_RE
+from .dashboard import CSS as BASE_CSS
+from .dashboard import SAFE_HREF_RE
 
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 _BARE_URL_RE = re.compile(r"(?<!['\"(])(https?://[^\s<>\)]+)")
@@ -149,7 +151,9 @@ def render_tracker_html(
     for t_idx, tbl in enumerate(tables):
         headers = tbl["headers"]
         rows = tbl["rows"]
-        status_col = next((i for i, h in enumerate(headers) if h.strip().lower() in ("status", "state", "decision")), None)
+        status_col = next(
+            (i for i, h in enumerate(headers) if h.strip().lower() in ("status", "state", "decision")), None
+        )
         num_cols = {i for i in range(len(headers)) if _is_numeric_col(rows, i)}
 
         statuses: list[str] = []
@@ -163,7 +167,9 @@ def render_tracker_html(
         controls.append(f"<input class='tr-search' type='search' placeholder='Filter rows…' data-search='t{t_idx}'>")
         if statuses:
             controls.append("<div class='tr-pills'>")
-            controls.append(f"<button type='button' class='tr-pill active' data-status='' data-target='t{t_idx}'>All</button>")
+            controls.append(
+                f"<button type='button' class='tr-pill active' data-status='' data-target='t{t_idx}'>All</button>"
+            )
             for sv in statuses[:10]:
                 controls.append(
                     f"<button type='button' class='tr-pill' data-status='{e(sv.lower(), quote=True)}' data-target='t{t_idx}'>{e(sv)}</button>"

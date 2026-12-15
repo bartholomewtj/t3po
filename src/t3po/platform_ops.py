@@ -6,6 +6,7 @@ Covers:
   - T3 runtime version detection (`detect_t3_version`)
   - Permission-hardened secret storage (`write_secret_file`, `load_webhook_url`)
 """
+
 from __future__ import annotations
 
 import ctypes
@@ -19,7 +20,7 @@ from typing import Any
 
 from .core import BOT_SLUG_RE, write_atomic
 
-GB = 1024 ** 3
+GB = 1024**3
 
 
 # ---------- Windows ctypes structs ----------
@@ -62,6 +63,7 @@ if sys.platform == "win32":
 
 # ---------- Pure parsers (unit-testable on every OS) ----------
 
+
 def parse_proc_meminfo(text: str) -> dict[str, float] | None:
     """Parse Linux `/proc/meminfo` text into `{commit_frac, free_gb, total_gb}`."""
     vals_kb: dict[str, int] = {}
@@ -81,11 +83,7 @@ def parse_proc_meminfo(text: str) -> dict[str, float] | None:
         return None
     avail_kb = vals_kb.get("MemAvailable")
     if avail_kb is None:
-        avail_kb = (
-            vals_kb.get("MemFree", 0)
-            + vals_kb.get("Buffers", 0)
-            + vals_kb.get("Cached", 0)
-        )
+        avail_kb = vals_kb.get("MemFree", 0) + vals_kb.get("Buffers", 0) + vals_kb.get("Cached", 0)
     avail_kb = max(0, min(avail_kb, total_kb))
     used_frac = (total_kb - avail_kb) / total_kb
     # Include swap pressure if CommitLimit/Committed_AS are both meaningful
@@ -137,23 +135,24 @@ def parse_macos_vm_stat(vm_stat_text: str, total_bytes: int) -> dict[str, float]
 
 # ---------- Live OS memory & process checks ----------
 
+
 def _memory_windows() -> dict[str, float] | None:
-    if sys.platform != "win32":
-        return None
-    try:
-        p = _PERFINFO()
-        p.cb = ctypes.sizeof(p)
-        if not ctypes.windll.kernel32.K32GetPerformanceInfo(ctypes.byref(p), p.cb):
+    if sys.platform == "win32":
+        try:
+            p = _PERFINFO()
+            p.cb = ctypes.sizeof(p)
+            if not ctypes.windll.kernel32.K32GetPerformanceInfo(ctypes.byref(p), p.cb):
+                return None
+            if not p.commit_limit or not p.page_size:
+                return None
+            return {
+                "commit_frac": p.commit_total / p.commit_limit,
+                "free_gb": (p.phys_avail * p.page_size) / GB,
+                "total_gb": (p.phys_total * p.page_size) / GB,
+            }
+        except Exception:  # noqa: BLE001
             return None
-        if not p.commit_limit or not p.page_size:
-            return None
-        return {
-            "commit_frac": p.commit_total / p.commit_limit,
-            "free_gb": (p.phys_avail * p.page_size) / GB,
-            "total_gb": (p.phys_total * p.page_size) / GB,
-        }
-    except Exception:  # noqa: BLE001
-        return None
+    return None
 
 
 def _memory_linux() -> dict[str, float] | None:
@@ -214,27 +213,27 @@ def match_t3_process_name(name_or_cmd: str, argv0: str | None = None) -> bool:
 
 
 def _t3_running_windows() -> bool:
-    if sys.platform != "win32":
-        return False
-    try:
-        k = ctypes.windll.kernel32
-        k.CreateToolhelp32Snapshot.restype = wt.HANDLE
-        snap = k.CreateToolhelp32Snapshot(2, 0)
-        if not snap or snap == wt.HANDLE(-1).value:
-            return False
+    if sys.platform == "win32":
         try:
-            e = _PE32()
-            e.size = ctypes.sizeof(e)
-            ok = k.Process32FirstW(snap, ctypes.byref(e))
-            while ok:
-                if match_t3_process_name(e.exe or "", argv0=e.exe or ""):
-                    return True
-                ok = k.Process32NextW(snap, ctypes.byref(e))
+            k = ctypes.windll.kernel32
+            k.CreateToolhelp32Snapshot.restype = wt.HANDLE
+            snap = k.CreateToolhelp32Snapshot(2, 0)
+            if not snap or snap == wt.HANDLE(-1).value:
+                return False
+            try:
+                e = _PE32()
+                e.size = ctypes.sizeof(e)
+                ok = k.Process32FirstW(snap, ctypes.byref(e))
+                while ok:
+                    if match_t3_process_name(e.exe or "", argv0=e.exe or ""):
+                        return True
+                    ok = k.Process32NextW(snap, ctypes.byref(e))
+                return False
+            finally:
+                k.CloseHandle(snap)
+        except Exception:  # noqa: BLE001
             return False
-        finally:
-            k.CloseHandle(snap)
-    except Exception:  # noqa: BLE001
-        return False
+    return False
 
 
 def _t3_running_linux() -> bool:
@@ -303,6 +302,7 @@ def detect_t3_version(versions_dir: Path | str | None = None) -> str:
 
 
 # ---------- Permission-hardened secrets ----------
+
 
 def _harden_permissions(path: Path, *, is_dir: bool = False) -> None:
     if sys.platform != "win32":

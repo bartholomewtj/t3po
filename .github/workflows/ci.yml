@@ -6,6 +6,28 @@ on:
   pull_request:
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lint and type-check tools (CI-only; runtime has zero third-party deps)
+        run: python -m pip install --upgrade ruff mypy
+
+      - name: Ruff lint
+        run: ruff check src tests t3po_cli.py
+
+      - name: Ruff format check
+        run: ruff format --check src tests t3po_cli.py
+
+      - name: Static type check (mypy)
+        run: mypy src t3po_cli.py
+
   test:
     strategy:
       fail-fast: false

@@ -3,6 +3,7 @@
 Uses T3 Code's theme CSS variables seamlessly when displayed via `html_render`, with Ledger-style
 light and dark fallbacks (petrol-steel hue, system fonts, zero external CDNs) when viewed standalone.
 """
+
 from __future__ import annotations
 
 import datetime as dt
@@ -15,15 +16,16 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
-from . import bus, decisions as dec_mod
+from . import bus
+from . import decisions as dec_mod
 from .config import (
     load_config,
     now_local,
-    router_name as cfg_router_name,
-    router_slug as cfg_router_slug,
     router_state_dir,
     to_local_dt,
 )
+from .config import router_name as cfg_router_name
+from .config import router_slug as cfg_router_slug
 from .core import normalize_hhmm, parse_iso, parse_registry, read_text, sections, write_atomic
 
 DESK_STALE_DAYS = 7
@@ -51,8 +53,12 @@ _MON_PAT = (
     r"Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?"
 )
 DATE_WORDS_RE = re.compile(
-    r"\b(?:(?P<d1>\d{1,2})(?:st|nd|rd|th)?\s+" + _MON_PAT.replace("(Jan", "(?P<m1>Jan", 1) + r"(?:,?\s+(?P<y1>20\d\d))?\b"
-    r"|" + _MON_PAT.replace("(Jan", "(?P<m2>Jan", 1) + r"\s+(?P<d2>\d{1,2})(?:st|nd|rd|th)?\b(?:,?\s+(?P<y2>20\d\d)\b)?)",
+    r"\b(?:(?P<d1>\d{1,2})(?:st|nd|rd|th)?\s+"
+    + _MON_PAT.replace("(Jan", "(?P<m1>Jan", 1)
+    + r"(?:,?\s+(?P<y1>20\d\d))?\b"
+    r"|"
+    + _MON_PAT.replace("(Jan", "(?P<m2>Jan", 1)
+    + r"\s+(?P<d2>\d{1,2})(?:st|nd|rd|th)?\b(?:,?\s+(?P<y2>20\d\d)\b)?)",
     re.I,
 )
 
@@ -276,16 +282,18 @@ def _dedupe_action_todos(entries: list[dict[str, Any]], owner_name: str = "") ->
             matched["_hrefs"] |= hrefs
             matched["_toks"] |= toks
         else:
-            merged.append({
-                "do": item["do"],
-                "detail": item.get("detail") or "",
-                "sources": list(item.get("sources") or []),
-                "links": list(item.get("links") or []),
-                "_norm": do_norm,
-                "_toks": set(toks),
-                "_hrefs": set(hrefs),
-                "_srcset": set(item_srcs),
-            })
+            merged.append(
+                {
+                    "do": item["do"],
+                    "detail": item.get("detail") or "",
+                    "sources": list(item.get("sources") or []),
+                    "links": list(item.get("links") or []),
+                    "_norm": do_norm,
+                    "_toks": set(toks),
+                    "_hrefs": set(hrefs),
+                    "_srcset": set(item_srcs),
+                }
+            )
     return [{"do": m["do"], "detail": m["detail"], "sources": m["sources"], "links": m["links"]} for m in merged]
 
 
@@ -301,7 +309,7 @@ def _due_soon(text: str, ref: dt.date) -> bool:
 
 
 def _seen_key(prefix: str, text: str) -> str:
-    return hashlib.sha1(f"{prefix}|{_plain(text)}".encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha1(f"{prefix}|{_plain(text)}".encode()).hexdigest()[:16]
 
 
 def _todo_pattern(cfg: dict[str, Any]) -> re.Pattern[str]:
@@ -370,7 +378,9 @@ def _load_decisions(
     try:
         rows = dec_mod.fetch_decisions(root)
     except sqlite3.Error as e:
-        return _parse_pending_decisions(root), f"Bus database unreadable: decisions may be out of date ({type(e).__name__})"
+        return _parse_pending_decisions(
+            root
+        ), f"Bus database unreadable: decisions may be out of date ({type(e).__name__})"
     if rows is None:
         return _parse_pending_decisions(root), ""
     out: list[dict[str, Any]] = []
@@ -383,15 +393,19 @@ def _load_decisions(
                 due_iso = s_dl
             else:
                 dl_utc = dec_mod._deadline_utc(s_dl, cfg)
-                due_iso = to_local_dt(dl_utc, cfg).date().isoformat() if dl_utc is not None else _local_date_iso(s_dl, cfg)
-        out.append({
-            "id": d["did"],
-            "decision": d["question"],
-            "from": folder_to_name.get(d["bot"], d["bot"]),
-            "deadline": dec_mod.fmt_deadline(raw_dl, cfg, now),
-            "options": " / ".join(d.get("options") or []),
-            "_due": due_iso,
-        })
+                due_iso = (
+                    to_local_dt(dl_utc, cfg).date().isoformat() if dl_utc is not None else _local_date_iso(s_dl, cfg)
+                )
+        out.append(
+            {
+                "id": d["did"],
+                "decision": d["question"],
+                "from": folder_to_name.get(d["bot"], d["bot"]),
+                "deadline": dec_mod.fmt_deadline(raw_dl, cfg, now),
+                "options": " / ".join(d.get("options") or []),
+                "_due": due_iso,
+            }
+        )
     return out, ""
 
 
@@ -562,9 +576,12 @@ def build_model(
                 desk_stale = True
 
         open_items = [x for x in sec.get("Open requests", []) if not _plain(x).lower().startswith("none")]
-        is_need = lambda x: bool(todo_re.match(x)) and not _references_only_closed_decisions(_plain(x), closed_dec_ids)
+
+        def is_need(x: str) -> bool:
+            return bool(todo_re.match(x)) and not _references_only_closed_decisions(_plain(x), closed_dec_ids)
+
         needs = [_parse_step(x, todo_re) for x in open_items if is_need(x)]
-        todos = [{"raw": x, "step": _parse_step(x, todo_re)} for x in open_items if is_need(x)]
+        todos: list[dict[str, Any]] = [{"raw": x, "step": _parse_step(x, todo_re)} for x in open_items if is_need(x)]
         other_open = [_plain(x) for x in open_items if not todo_re.match(x)]
         recent = [x for x in sec.get("Last 7 days", []) if not NOISE_RE.search(x)]
         latest = queued.get(row["name"], []) or queued.get(folder, [])
@@ -574,9 +591,13 @@ def build_model(
         if probe_rows:
             newest_p = max(probe_rows, key=lambda x: str(x.get("last_run_at") or ""))
             p_hhmm = str(newest_p.get("last_run_at") or "")[11:16]
-            probe_line = _plain(f"probe {newest_p['probe_id']} ({newest_p['last_status']} {p_hhmm}): {newest_p['last_summary']}")
+            probe_line = _plain(
+                f"probe {newest_p['probe_id']} ({newest_p['last_status']} {p_hhmm}): {newest_p['last_summary']}"
+            )
 
-        latest_line = _plain(latest[-1]) if latest else (probe_line or (_plain(recent[-1]) if recent else "No report yet."))
+        latest_line = (
+            _plain(latest[-1]) if latest else (probe_line or (_plain(recent[-1]) if recent else "No report yet."))
+        )
 
         links: list[dict[str, str]] = []
         tlink = _thread_link(cfg, row["threadId"])
@@ -600,45 +621,58 @@ def build_model(
         failed_list = bmeta.get("failedTasks", [])
         failed_cnt = len(failed_list)
         if pend_req > 0 and not needs:
-            needs.append({"do": f"Pending prompt in {row['name']} thread", "detail": f"{pend_req} waiting request(s)", "links": []})
+            needs.append(
+                {
+                    "do": f"Pending prompt in {row['name']} thread",
+                    "detail": f"{pend_req} waiting request(s)",
+                    "links": [],
+                }
+            )
         if pend_req > 0:
-            todos.append({
-                "raw": f"pending prompt {row['name']}",
-                "always": True,
-                "step": {"do": f"Answer the waiting prompt in the {row['name']} thread", "detail": f"{pend_req} waiting request(s)", "links": []},
-            })
+            todos.append(
+                {
+                    "raw": f"pending prompt {row['name']}",
+                    "always": True,
+                    "step": {
+                        "do": f"Answer the waiting prompt in the {row['name']} thread",
+                        "detail": f"{pend_req} waiting request(s)",
+                        "links": [],
+                    },
+                }
+            )
         for n_item in needs:
             item_links = list(n_item.get("links") or [])
-            action_todos_raw.append({
-                "do": n_item["do"],
-                "detail": n_item.get("detail") or "",
-                "sources": [row["name"]],
-                "links": item_links + links[:1],
-                "_matchHrefs": [lk["href"] for lk in item_links if lk.get("href")],
-            })
-        failed_titles = [
-            str((f.get("title") if isinstance(f, dict) else f) or "untitled task")
-            for f in failed_list
-        ]
+            action_todos_raw.append(
+                {
+                    "do": n_item["do"],
+                    "detail": n_item.get("detail") or "",
+                    "sources": [row["name"]],
+                    "links": item_links + links[:1],
+                    "_matchHrefs": [lk["href"] for lk in item_links if lk.get("href")],
+                }
+            )
+        failed_titles = [str((f.get("title") if isinstance(f, dict) else f) or "untitled task") for f in failed_list]
         state = "needs-you" if needs else run
-        tiles.append({
-            "id": folder,
-            "title": row["name"],
-            "failedTasks": failed_cnt,
-            "state": state,
-            "stateLabel": STATE_LABEL[state],
-            "run": run,
-            "latest": latest_line,
-            "fresh": bool(latest),
-            "needsYou": needs,
-            "open": other_open,
-            "deskUpdated": desk_date,
-            "deskStale": desk_stale,
-            "links": links,
-            "_todos": todos,
-            "_queued": latest,
-            "_failed": failed_titles,
-        })
+        tiles.append(
+            {
+                "id": folder,
+                "title": row["name"],
+                "failedTasks": failed_cnt,
+                "state": state,
+                "stateLabel": STATE_LABEL[state],
+                "run": run,
+                "latest": latest_line,
+                "fresh": bool(latest),
+                "needsYou": needs,
+                "open": other_open,
+                "deskUpdated": desk_date,
+                "deskStale": desk_stale,
+                "links": links,
+                "_todos": todos,
+                "_queued": latest,
+                "_failed": failed_titles,
+            }
+        )
 
     order = {"needs-you": 0, "running": 2, "idle": 3, "unknown": 4}
     tiles.sort(
@@ -650,23 +684,26 @@ def build_model(
     )
 
     # Durable Workflows (read-only from botd-status.json)
-    wf_raw = botd_data.get("workflows") if isinstance(botd_data.get("workflows"), dict) else {}
+    raw_wf = botd_data.get("workflows")
+    wf_raw: dict[str, Any] = raw_wf if isinstance(raw_wf, dict) else {}
     wf_asks: list[dict[str, Any]] = []
     for a in wf_raw.get("openAsks") or []:
         dl_iso = a.get("deadline") or ""
         dl_label = _fmt_ts_short(dl_iso, cfg, today) if dl_iso else "—"
-        wf_asks.append({
-            "runId": a.get("runId") or "",
-            "waitName": a.get("waitName") or "",
-            "workflow": a.get("workflow") or "",
-            "title": _plain(str(a.get("title") or "Workflow approval")),
-            "kind": str(a.get("kind") or ""),
-            "summary": _clip(str(a.get("summary") or ""), 160),
-            "choices": " / ".join(str(c) for c in (a.get("choices") or [])),
-            "deadline": dl_label,
-            "_due": _local_date_iso(dl_iso, cfg),
-            "href": _workflows_link(cfg, a.get("runId")) or "",
-        })
+        wf_asks.append(
+            {
+                "runId": a.get("runId") or "",
+                "waitName": a.get("waitName") or "",
+                "workflow": a.get("workflow") or "",
+                "title": _plain(str(a.get("title") or "Workflow approval")),
+                "kind": str(a.get("kind") or ""),
+                "summary": _clip(str(a.get("summary") or ""), 160),
+                "choices": " / ".join(str(c) for c in (a.get("choices") or [])),
+                "deadline": dl_label,
+                "_due": _local_date_iso(dl_iso, cfg),
+                "href": _workflows_link(cfg, a.get("runId")) or "",
+            }
+        )
     wf_runs: list[dict[str, Any]] = []
     for w in wf_raw.get("latest") or []:
         st_w = str(w.get("status") or "unknown").lower()
@@ -679,16 +716,18 @@ def build_model(
             "stopped": ("", "Stopped"),
             "cancelled": ("", "Cancelled"),
         }.get(st_w, ("", st_w))
-        wf_runs.append({
-            "runId": w.get("runId") or "",
-            "workflow": str(w.get("workflow") or ""),
-            "status": st_w,
-            "badgeClass": badge_cls,
-            "badgeLabel": badge_lbl,
-            "when": _fmt_ts_short(w.get("endedAt") or w.get("updatedAt") or w.get("startedAt"), cfg, today),
-            "summary": _clip(str(w.get("detail") or w.get("title") or ""), 130),
-            "href": _workflows_link(cfg, w.get("runId")) or "",
-        })
+        wf_runs.append(
+            {
+                "runId": w.get("runId") or "",
+                "workflow": str(w.get("workflow") or ""),
+                "status": st_w,
+                "badgeClass": badge_cls,
+                "badgeLabel": badge_lbl,
+                "when": _fmt_ts_short(w.get("endedAt") or w.get("updatedAt") or w.get("startedAt"), cfg, today),
+                "summary": _clip(str(w.get("detail") or w.get("title") or ""), 130),
+                "href": _workflows_link(cfg, w.get("runId")) or "",
+            }
+        )
 
     decs, dec_err = _load_decisions(r, cfg, folder_to_name, t)
 
@@ -781,13 +820,15 @@ def digest_view(model: dict[str, Any], slot: str, seen: dict[str, Any]) -> tuple
             if td.get("always") or is_morning or due_soon or first_time:
                 shown_needs.append(td["step"])
                 item_links = list(td["step"].get("links") or [])
-                action_todos_raw.append({
-                    "do": td["step"]["do"],
-                    "detail": td["step"].get("detail") or "",
-                    "sources": [tile["title"]],
-                    "links": item_links + (tile["links"][:1] if tile.get("links") else []),
-                    "_matchHrefs": [lk["href"] for lk in item_links if lk.get("href")],
-                })
+                action_todos_raw.append(
+                    {
+                        "do": td["step"]["do"],
+                        "detail": td["step"].get("detail") or "",
+                        "sources": [tile["title"]],
+                        "links": item_links + (tile["links"][:1] if tile.get("links") else []),
+                        "_matchHrefs": [lk["href"] for lk in item_links if lk.get("href")],
+                    }
+                )
 
         q_items: list[str] = tile["_queued"]
         failed: list[str] = tile["_failed"]
@@ -804,32 +845,36 @@ def digest_view(model: dict[str, Any], slot: str, seen: dict[str, Any]) -> tuple
 
         headline = _plain(q_items[-1]) if q_items else ""
         more = [_plain(x) for x in q_items[:-1]] if len(q_items) > 1 else []
-        cards.append({
-            "id": tile["id"],
-            "title": tile["title"],
-            "state": c_state,
-            "stateLabel": c_label,
-            "needsYou": shown_needs,
-            "failed": failed,
-            "headline": headline,
-            "more": more,
-            "links": tile["links"],
-        })
+        cards.append(
+            {
+                "id": tile["id"],
+                "title": tile["title"],
+                "state": c_state,
+                "stateLabel": c_label,
+                "needsYou": shown_needs,
+                "failed": failed,
+                "headline": headline,
+                "more": more,
+                "links": tile["links"],
+            }
+        )
 
     # Surface router / probe digest updates so non-worker notices are never dropped or committed unseen.
     sys_q: list[str] = model.get("_systemQueue") or []
     if sys_q:
-        cards.append({
-            "id": "system",
-            "title": f"{model.get('_routerName', 't3po')} & system",
-            "state": "new",
-            "stateLabel": "System",
-            "needsYou": [],
-            "failed": [],
-            "headline": _plain(sys_q[-1]),
-            "more": [_plain(x) for x in sys_q[:-1]] if len(sys_q) > 1 else [],
-            "links": [],
-        })
+        cards.append(
+            {
+                "id": "system",
+                "title": f"{model.get('_routerName', 't3po')} & system",
+                "state": "new",
+                "stateLabel": "System",
+                "needsYou": [],
+                "failed": [],
+                "headline": _plain(sys_q[-1]),
+                "more": [_plain(x) for x in sys_q[:-1]] if len(sys_q) > 1 else [],
+                "links": [],
+            }
+        )
 
     # Decisions & workflow asks force a digest on first sight, morning slot, or within 2 days of deadline.
     decisions_due = False
@@ -840,7 +885,9 @@ def digest_view(model: dict[str, Any], slot: str, seen: dict[str, Any]) -> tuple
         dk = _seen_key("decision", dec["id"])
         first = dk not in seen
         new_seen[dk] = today.isoformat()
-        decisions_due = decisions_due or first or is_morning or _due_soon(dec.get("_due") or dec.get("deadline") or "", today)
+        decisions_due = (
+            decisions_due or first or is_morning or _due_soon(dec.get("_due") or dec.get("deadline") or "", today)
+        )
 
     wf_asks_due = False
     for ask in model.get("workflowAsks") or []:
@@ -851,9 +898,7 @@ def digest_view(model: dict[str, Any], slot: str, seen: dict[str, Any]) -> tuple
 
     settled_list: list[str] = model["_settled"]
     settled_line = (
-        f"Settled {len(settled_list)} quiet bot thread(s) ({', '.join(settled_list)})"
-        if settled_list
-        else ""
+        f"Settled {len(settled_list)} quiet bot thread(s) ({', '.join(settled_list)})" if settled_list else ""
     )
     out = {
         "schema": "t3po-digest/v2",
@@ -893,6 +938,7 @@ def _public(obj: Any) -> Any:
 
 
 # ---------- HTML rendering ----------
+
 
 def _a_html(links: list[dict[str, str]], sep: str = "") -> str:
     e = html.escape
@@ -1043,10 +1089,7 @@ def _head_html(d: dict[str, Any]) -> list[str]:
     ]
     parts.append(_decisions_html(d))
     if d.get("alerts"):
-        rows = "".join(
-            f"<tr><td><span class='badge bad'>ALERT</span></td><td>{e(a)}</td></tr>"
-            for a in d["alerts"]
-        )
+        rows = "".join(f"<tr><td><span class='badge bad'>ALERT</span></td><td>{e(a)}</td></tr>" for a in d["alerts"])
         parts.append(
             _section(
                 "Health alerts",
@@ -1105,14 +1148,18 @@ def draw_full(d: dict[str, Any]) -> str:
                 for x in (
                     t["stateLabel"] if busy else "",
                     f"{failed} failed" if failed else "",
-                    ("no desk date" if t["deskUpdated"] == "?" else f"desk {t['deskUpdated']}") if t.get("deskStale") else "",
+                    ("no desk date" if t["deskUpdated"] == "?" else f"desk {t['deskUpdated']}")
+                    if t.get("deskStale")
+                    else "",
                 )
                 if x
             )
             body = [_row_start(t["title"], state, tag, t["links"]), _todos_html(t["needsYou"])]
             pts = [t["latest"]] + list(t["open"])
             shown, rest = pts[:FULL_POINTS], pts[FULL_POINTS:]
-            more = f"<li class='more' title='{e(chr(10).join(rest), quote=True)}'>+{len(rest)} more</li>" if rest else ""
+            more = (
+                f"<li class='more' title='{e(chr(10).join(rest), quote=True)}'>+{len(rest)} more</li>" if rest else ""
+            )
             body.append(
                 "<ul class='op'>"
                 + "".join(f"<li title='{e(x, quote=True)}'>{e(x)}</li>" for x in shown)
@@ -1127,14 +1174,19 @@ def draw_full(d: dict[str, Any]) -> str:
             _section(
                 "Bots",
                 "0 workers",
-                "<p class='t3po-decisions-empty'>No worker bots configured yet. Add one with `t3po add-bot`.</p>" + _maintenance_html(d),
+                "<p class='t3po-decisions-empty'>No worker bots configured yet. Add one with `t3po add-bot`.</p>"
+                + _maintenance_html(d),
             )
         )
     sys_updates = d.get("systemUpdates") or []
     if sys_updates:
         recent_sys = list(reversed(sys_updates))
         shown_sys, rest_sys = recent_sys[:FULL_POINTS], recent_sys[FULL_POINTS:]
-        more_sys = f"<li class='more' title='{e(chr(10).join(rest_sys), quote=True)}'>+{len(rest_sys)} more</li>" if rest_sys else ""
+        more_sys = (
+            f"<li class='more' title='{e(chr(10).join(rest_sys), quote=True)}'>+{len(rest_sys)} more</li>"
+            if rest_sys
+            else ""
+        )
         r_lbl = f"{d.get('routerName') or 't3po'} & system"
         sys_row = (
             "<div class='rows'>"
@@ -1197,6 +1249,7 @@ def draw_digest(d: dict[str, Any]) -> str:
 
 
 # ---------- High-level entry points ----------
+
 
 def run_digest_preflight(
     root: Path | str,

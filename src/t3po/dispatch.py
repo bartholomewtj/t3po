@@ -1,4 +1,5 @@
 """Admission-gated wake dispatcher, zero-token digest-gate, and daily health-gate for t3po."""
+
 from __future__ import annotations
 
 import datetime as dt
@@ -17,11 +18,11 @@ from . import __version__, botd, bus, platform_ops, t3db
 from .config import (
     load_config,
     now_local,
-    router_slug as cfg_router_slug,
     router_state_dir,
     secrets_dir_for,
     to_local_dt,
 )
+from .config import router_slug as cfg_router_slug
 from .core import fmt_utc, normalize_hhmm, parse_iso, parse_registry, read_text
 
 RETRY_BACKOFF_MIN = (10, 20, 40)
@@ -320,14 +321,16 @@ def dispatch_once(
     try:
         # 1. Check T3 liveness & readability BEFORE any lease recovery.
         if not alive or not t3_act["ok"]:
-            due_bots = sorted({
-                row["to_bot"].lower()
-                for row in c.execute(
-                    "SELECT to_bot FROM messages WHERE status = 'pending' AND wake_class = 'now' AND not_before <= ?",
-                    (now_iso,),
-                ).fetchall()
-                if not target_filter or row["to_bot"].lower() == target_filter
-            })
+            due_bots = sorted(
+                {
+                    row["to_bot"].lower()
+                    for row in c.execute(
+                        "SELECT to_bot FROM messages WHERE status = 'pending' AND wake_class = 'now' AND not_before <= ?",
+                        (now_iso,),
+                    ).fetchall()
+                    if not target_filter or row["to_bot"].lower() == target_filter
+                }
+            )
             if not due_bots:
                 return {"status": "idle", "sent": [], "deferred": [], "recovered": {}}
             reason = "t3 not running" if not alive else "t3 sqlite unreadable"
@@ -441,7 +444,9 @@ def dispatch_once(
 
                 reserved_bots = {
                     row["bot"].lower()
-                    for row in c.execute("SELECT bot FROM wake_reservations WHERE expires_at > ?", (now_iso,)).fetchall()
+                    for row in c.execute(
+                        "SELECT bot FROM wake_reservations WHERE expires_at > ?", (now_iso,)
+                    ).fetchall()
                 } | dry_reserved
 
                 if (tid and (tid in active_threads or tid in pending_wh_slots)) or bot in reserved_bots:
@@ -477,7 +482,15 @@ def dispatch_once(
                 else:
                     if mem is None:
                         if not dry_run:
-                            _log_wake(c, bot, now_iso, log_urgency, None, "deferred_ram", "memory unreadable (fail conservative)")
+                            _log_wake(
+                                c,
+                                bot,
+                                now_iso,
+                                log_urgency,
+                                None,
+                                "deferred_ram",
+                                "memory unreadable (fail conservative)",
+                            )
                             c.execute("COMMIT")
                         deferred.append({"bot": bot, "outcome": "deferred_ram", "detail": "memory unreadable"})
                         continue
@@ -656,6 +669,7 @@ def dispatch_once(
 
 # ---------- probes & scheduler heartbeats ----------
 
+
 def _load_expected_probes(root: Path, cfg: dict[str, Any]) -> list[dict[str, Any]]:
     p = router_state_dir(root, cfg) / "expected-probes.json"
     try:
@@ -682,7 +696,9 @@ def check_probe_heartbeats(
     try:
         c = bus.connect(bus.db_path(r), readonly=True)
     except sqlite3.Error as e:
-        return [{"probeId": "bus.sqlite", "bot": rslug, "status": "error", "detail": f"bus unreadable: {type(e).__name__}"}]
+        return [
+            {"probeId": "bus.sqlite", "bot": rslug, "status": "error", "detail": f"bus unreadable: {type(e).__name__}"}
+        ]
 
     rows = []
     if c is not None:
@@ -693,7 +709,14 @@ def check_probe_heartbeats(
                    FROM probe_state ORDER BY probe_id ASC"""
             ).fetchall()
         except sqlite3.Error as e:
-            return [{"probeId": "probe_state", "bot": rslug, "status": "error", "detail": f"probe_state unreadable: {type(e).__name__}"}]
+            return [
+                {
+                    "probeId": "probe_state",
+                    "bot": rslug,
+                    "status": "error",
+                    "detail": f"probe_state unreadable: {type(e).__name__}",
+                }
+            ]
         finally:
             c.close()
 
@@ -706,24 +729,28 @@ def check_probe_heartbeats(
             problems.append({"probeId": pid, "bot": row["bot"], "status": "error", "detail": row["last_summary"]})
             continue
         if int(row["consecutive_failures"] or 0) >= 2:
-            problems.append({
-                "probeId": pid,
-                "bot": row["bot"],
-                "status": row["last_status"],
-                "detail": f"{row['consecutive_failures']} consecutive failures: {row['last_summary']}",
-            })
+            problems.append(
+                {
+                    "probeId": pid,
+                    "bot": row["bot"],
+                    "status": row["last_status"],
+                    "detail": f"{row['consecutive_failures']} consecutive failures: {row['last_summary']}",
+                }
+            )
             continue
         last_dt = parse_iso(row["last_run_at"])
         cadence = int(row["expected_cadence_min"] or 0)
         if cadence > 0 and last_dt is not None:
             age_min = (now - last_dt).total_seconds() / 60.0
             if age_min > cadence * PROBE_STALE_FACTOR:
-                problems.append({
-                    "probeId": pid,
-                    "bot": row["bot"],
-                    "status": "stale",
-                    "detail": f"last run {int(age_min)}m ago (cadence {cadence}m)",
-                })
+                problems.append(
+                    {
+                        "probeId": pid,
+                        "bot": row["bot"],
+                        "status": "stale",
+                        "detail": f"last run {int(age_min)}m ago (cadence {cadence}m)",
+                    }
+                )
 
     for exp in _load_expected_probes(r, cfg):
         if not isinstance(exp, dict):
@@ -734,12 +761,14 @@ def check_probe_heartbeats(
         grace_dt = parse_iso(exp.get("graceUntil"))
         if grace_dt is not None and now < grace_dt:
             continue
-        problems.append({
-            "probeId": pid,
-            "bot": str(exp.get("bot") or rslug),
-            "status": "missing",
-            "detail": "configured probe has never recorded a heartbeat in probe_state",
-        })
+        problems.append(
+            {
+                "probeId": pid,
+                "bot": str(exp.get("bot") or rslug),
+                "status": "missing",
+                "detail": "configured probe has never recorded a heartbeat in probe_state",
+            }
+        )
 
     # Default live OS scheduler check when scheduler.mode == "os" and jobs were installed for this workspace.
     active_sch_fn = schtasks_fn
@@ -762,13 +791,17 @@ def check_probe_heartbeats(
             tname = str(task.get("taskName") or "scheduled-task")
             state = str(task.get("state") or "").lower()
             rc = task.get("lastTaskResult")
-            if state in ("disabled", "error", "missing", "inactive") or (isinstance(rc, int) and rc not in (0, 267009, 267011)):
-                problems.append({
-                    "probeId": tname,
-                    "bot": rslug,
-                    "status": "error",
-                    "detail": f"OS scheduler state={state or '?'} lastResult={rc}",
-                })
+            if state in ("disabled", "error", "missing", "inactive") or (
+                isinstance(rc, int) and rc not in (0, 267009, 267011)
+            ):
+                problems.append(
+                    {
+                        "probeId": tname,
+                        "bot": rslug,
+                        "status": "error",
+                        "detail": f"OS scheduler state={state or '?'} lastResult={rc}",
+                    }
+                )
                 continue
             low_name = tname.lower()
             is_dispatch = (
@@ -781,16 +814,19 @@ def check_probe_heartbeats(
                 if lrt is not None and lrt.year >= 2020:
                     age_min = (now - lrt).total_seconds() / 60.0
                     if age_min > 10.0:
-                        problems.append({
-                            "probeId": tname,
-                            "bot": rslug,
-                            "status": "stale",
-                            "detail": f"{tname} last ran {int(age_min)}m ago",
-                        })
+                        problems.append(
+                            {
+                                "probeId": tname,
+                                "bot": rslug,
+                                "status": "stale",
+                                "detail": f"{tname} last ran {int(age_min)}m ago",
+                            }
+                        )
     return problems
 
 
 # ---------- digest-gate & health-gate ----------
+
 
 def _slot_recipe(cfg: dict[str, Any], slot: str) -> str:
     norm = normalize_hhmm(slot, field_name="slot")
@@ -915,7 +951,12 @@ def digest_gate(
                 now=t,
                 root=r,
             )
-            return {"action": "already_triggered", "slot": slot, "messageId": existing["id"], "status": existing["status"]}
+            return {
+                "action": "already_triggered",
+                "slot": slot,
+                "messageId": existing["id"],
+                "status": existing["status"],
+            }
 
     commit = bus.probe_commit(
         probe_id="digest-gate",
@@ -981,7 +1022,9 @@ def health_gate(
     if not dry_run:
         botd.persist_status(r, data, record_settle=True)
         botd.snapshot_all_bots(r, now=t, t3_db=t3_db)
-    cands = botd.compute_settle_candidates(r, data, now=t) if data.get("dbConnected") and not data.get("busError") else []
+    cands = (
+        botd.compute_settle_candidates(r, data, now=t) if data.get("dbConnected") and not data.get("busError") else []
+    )
 
     prev_base: dict[str, Any] = {}
     dead_count = 0
@@ -1004,9 +1047,7 @@ def health_gate(
     cur_rules = _rules_fingerprint(r)
     prev_rules = prev_base.get("rules")
     changed_rules = (
-        sorted(k for k, v in cur_rules.items() if prev_rules.get(k) != v)
-        if isinstance(prev_rules, dict)
-        else []
+        sorted(k for k, v in cur_rules.items() if prev_rules.get(k) != v) if isinstance(prev_rules, dict) else []
     )
 
     passive_notified: list[str] = []
@@ -1065,7 +1106,9 @@ def health_gate(
     if t.day == 1 and not bus_read_err and not data.get("busError"):
         arch = bus.archive_bus(apply=False, now=t, root=r)
         if arch["eligible_messages"] or arch["eligible_wake_log"]:
-            reasons.append(f"1st-of-month archive ready ({arch['eligible_messages']} msgs, {arch['eligible_wake_log']} wake_log)")
+            reasons.append(
+                f"1st-of-month archive ready ({arch['eligible_messages']} msgs, {arch['eligible_wake_log']} wake_log)"
+            )
 
     # Size warnings ride the next digest rather than waking router immediately.
     if data.get("sizeWarnings") and not dry_run and not bus_read_err:

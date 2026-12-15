@@ -1,4 +1,5 @@
 """Strictly read-only reader for T3 Code's `statev2.sqlite`."""
+
 from __future__ import annotations
 
 import datetime as dt
@@ -311,25 +312,27 @@ def query_workflows(conn: sqlite3.Connection) -> dict[str, Any]:
                     tags = [str(x) for x in raw_tags]
             except ValueError:
                 pass
-            latest.append({
-                "runId": row["run_id"],
-                "workflow": wf,
-                "version": row["version"],
-                "title": row["title"] or wf,
-                "status": str(row["status"] or "unknown").lower(),
-                "detail": row["detail"] or "",
-                "pauses": int(row["pauses"] or 0),
-                "held": bool(row["held"]),
-                "startedAt": row["started_at"],
-                "updatedAt": row["updated_at"],
-                "endedAt": row["ended_at"],
-                "tags": tags,
-                "subjectUrl": row["subject_url"],
-            })
+            latest.append(
+                {
+                    "runId": row["run_id"],
+                    "workflow": wf,
+                    "version": row["version"],
+                    "title": row["title"] or wf,
+                    "status": str(row["status"] or "unknown").lower(),
+                    "detail": row["detail"] or "",
+                    "pauses": int(row["pauses"] or 0),
+                    "held": bool(row["held"]),
+                    "startedAt": row["started_at"],
+                    "updatedAt": row["updated_at"],
+                    "endedAt": row["ended_at"],
+                    "tags": tags,
+                    "subjectUrl": row["subject_url"],
+                }
+            )
 
         for row in conn.execute(
-            f"""SELECT run_id, workflow, title, status, detail, {pauses_col.replace('r.', '')},
-                       {held_col.replace('r.', '')}, started_at, updated_at
+            f"""SELECT run_id, workflow, title, status, detail, {pauses_col.replace("r.", "")},
+                       {held_col.replace("r.", "")}, started_at, updated_at
                 FROM workflow_runs
                 WHERE LOWER(status) IN ('paused', 'running')
                 ORDER BY updated_at DESC"""
@@ -371,8 +374,11 @@ def query_workflows(conn: sqlite3.Connection) -> dict[str, Any]:
                             req = parsed
                     except ValueError:
                         pass
-                    data_obj = req.get("data") if isinstance(req.get("data"), dict) else {}
-                    choices = [str(c) for c in (req.get("choices") or [])] if isinstance(req.get("choices"), list) else []
+                    raw_data = req.get("data")
+                    data_obj: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+                    choices = (
+                        [str(c) for c in (req.get("choices") or [])] if isinstance(req.get("choices"), list) else []
+                    )
                     summary = ""
                     for key in ("reclaim", "proposedAction", "summary", "notes"):
                         val = data_obj.get(key)
@@ -381,18 +387,20 @@ def query_workflows(conn: sqlite3.Connection) -> dict[str, Any]:
                             break
                     if len(summary) > 180:
                         summary = summary[:179] + "…"
-                    open_asks.append({
-                        "runId": w["run_id"],
-                        "waitName": w["name"],
-                        "workflow": w["workflow"],
-                        "runTitle": w["run_title"] or w["workflow"],
-                        "title": str(req.get("title") or w["name"] or "Workflow approval"),
-                        "kind": str(req.get("kind") or ""),
-                        "choices": choices,
-                        "summary": summary,
-                        "openedAt": w["opened_at"],
-                        "deadline": w["deadline"],
-                    })
+                    open_asks.append(
+                        {
+                            "runId": w["run_id"],
+                            "waitName": w["name"],
+                            "workflow": w["workflow"],
+                            "runTitle": w["run_title"] or w["workflow"],
+                            "title": str(req.get("title") or w["name"] or "Workflow approval"),
+                            "kind": str(req.get("kind") or ""),
+                            "choices": choices,
+                            "summary": summary,
+                            "openedAt": w["opened_at"],
+                            "deadline": w["deadline"],
+                        }
+                    )
             except sqlite3.Error:
                 open_asks = []
     except sqlite3.Error:
@@ -518,7 +526,11 @@ def query_t3_activity(
                     d = json.loads(mr["payload_json"]) if mr["payload_json"] else {}
                 except ValueError:
                     continue
-                if isinstance(d, dict) and d.get("createdBy") == "user" and d.get("creationSource") in ("web", "mobile"):
+                if (
+                    isinstance(d, dict)
+                    and d.get("createdBy") == "user"
+                    and d.get("creationSource") in ("web", "mobile")
+                ):
                     mts = parse_iso(mr["created_at"])
                     if mts is not None and mts.astimezone(dt.timezone.utc) >= cutoff_utc:
                         recent_owner_bots.add(folder)

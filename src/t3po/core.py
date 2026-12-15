@@ -1,4 +1,5 @@
 """Core stdlib utilities for t3po: atomic I/O, fence-safe markdown, read-only SQLite, and registry helpers."""
+
 from __future__ import annotations
 
 import datetime as dt
@@ -28,6 +29,7 @@ _FRAC_SEC_RE = re.compile(r"\.(\d+)(?=(?:[+-]\d{2}:\d{2}|Z)?$)")
 
 # ---------- stdio ----------
 
+
 def ensure_utf8_stdio() -> None:
     """Prevent UnicodeEncodeError/UnicodeDecodeError on Windows cp1252 consoles (incl. `python -I`)."""
     if sys.stdin is not None and hasattr(sys.stdin, "reconfigure"):
@@ -44,6 +46,7 @@ def ensure_utf8_stdio() -> None:
 
 
 # ---------- file I/O ----------
+
 
 def read_text(path: Path | str) -> str:
     """Read UTF-8 text with or without BOM, tolerant of mixed newlines."""
@@ -77,6 +80,7 @@ def write_atomic(path: Path | str, text: str, encoding: str = "utf-8") -> None:
 
 
 # ---------- strings & markdown ----------
+
 
 def unquote(value: Any) -> str:
     v = str(value if value is not None else "").strip()
@@ -151,6 +155,7 @@ def sections(md: str) -> dict[str, list[str]]:
 
 # ---------- timestamps ----------
 
+
 def fmt_iso(t: dt.datetime) -> str:
     """ISO-8601 seconds-precision timestamp preserving timezone offset."""
     if t.tzinfo is None:
@@ -202,6 +207,7 @@ def parse_iso_utc(ts: str | None) -> dt.datetime | None:
 
 # ---------- SQLite ----------
 
+
 def open_sqlite_ro(
     path: Path | str,
     timeout: float = 5.0,
@@ -238,6 +244,7 @@ def open_sqlite_ro(
 
 
 # ---------- registry.md ----------
+
 
 def parse_registry(path: Path | str, skip_names: tuple[str, ...] | set[str] = ()) -> list[dict[str, str]]:
     """Parse active rows of registry.md, skipping retired/removed bots."""

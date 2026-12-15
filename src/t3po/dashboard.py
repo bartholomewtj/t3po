@@ -471,23 +471,8 @@ def _morning_slot(cfg: dict[str, Any]) -> str:
     return min(times) if times else "08:30"
 
 
-def build_model(
-    root: Path | str,
-    *,
-    title: str = "t3po dashboard",
-    status_data: dict[str, Any] | None = None,
-    status_file: Path | None = None,
-    now: dt.datetime | None = None,
-) -> dict[str, Any]:
-    r = Path(root)
-    cfg = load_config(r)
-    rslug = cfg_router_slug(cfg)
-    owner_name = str((cfg.get("owner") or {}).get("name") or "Owner").strip() or "Owner"
-    t = now if now is not None else now_local(cfg)
-    today = t.date()
-    todo_re = _todo_pattern(cfg)
-    state_dir = router_state_dir(r, cfg)
-
+def _load_botd_data(state_dir: Path, status_data: dict[str, Any] | None, status_file: Path | None) -> dict[str, Any]:
+    """Return the given botd status, else read `botd-status.json` (empty on a missing or bad file)."""
     if status_data is not None:
         botd_data = status_data
     else:
@@ -496,14 +481,11 @@ def build_model(
             botd_data = json.loads(read_text(sf))
         except (OSError, ValueError):
             botd_data = {}
+    return botd_data
 
-    reg = parse_registry(r / "registry.md")
-    by_folder = {str(b.get("folder") or "").lower(): b for b in botd_data.get("bots", [])}
-    st_map = botd_data.get("threadStatus") or {}
-    folder_to_name = {row["folder"].lower(): row["name"] for row in reg}
-    closed_dec_ids = dec_mod.closed_decision_ids(r)
 
-    # Unsent bus digest items & probe summaries
+def _read_bus_digest(r: Path) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]], str]:
+    """Read unsent digest rows and per-bot probe summaries from the bus; never raises."""
     bus_err = ""
     bus_digest_rows: list[dict[str, Any]] = []
     bus_probes: dict[str, list[dict[str, Any]]] = {}
@@ -520,7 +502,16 @@ def build_model(
                 c_ro.close()
     except Exception as e:  # noqa: BLE001
         bus_err = f"Bus database unreadable ({type(e).__name__})"
+    return bus_digest_rows, bus_probes, bus_err
 
+
+def _route_bus_digest_rows(
+    bus_digest_rows: list[dict[str, Any]],
+    reg: list[dict[str, str]],
+    rslug: str,
+    folder_to_name: dict[str, str],
+) -> tuple[dict[str, list[str]], list[str], list[str], list[str], list[dict[str, Any]]]:
+    """Sort digest rows into per-bot queues, system updates, maintenance lines, settled names and a manifest."""
     queued: dict[str, list[str]] = {}
     system_queued: list[str] = []
     maintenance_lines: list[str] = []
@@ -551,129 +542,204 @@ def build_model(
         else:
             prefix = f"{frm}: " if frm not in (rslug, "") else ""
             system_queued.append(f"{prefix}{hl}")
+    return queued, system_queued, maintenance_lines, settled_names, bus_items_manifest
 
-    for sw in botd_data.get("sizeWarnings") or []:
+
+def _desk_freshness(desk_txt: str, today: dt.date) -> tuple[str, bool]:
+    """Return a desk file's `Updated:` date (or `?`) and whether it is stale."""
+    desk_date = _desk_updated_date(desk_txt) if desk_txt else "?"
+    desk_stale = False
+    if desk_date != "?":
+        try:
+            dd = dt.date.fromisoformat(desk_date)
+            desk_stale = (today - dd).days > DESK_STALE_DAYS
+        except ValueError:
+            desk_stale = True
+    return desk_date, desk_stale
+
+
+def _probe_line(probe_rows: list[dict[str, Any]]) -> str:
+    """Summarize a bot's most recently run probe as one plain line (empty when it has none)."""
+    probe_line = ""
+    if probe_rows:
+        newest_p = max(probe_rows, key=lambda x: str(x.get("last_run_at") or ""))
+        p_hhmm = str(newest_p.get("last_run_at") or "")[11:16]
+        probe_line = _plain(
+            f"probe {newest_p['probe_id']} ({newest_p['last_status']} {p_hhmm}): {newest_p['last_summary']}"
+        )
+    return probe_line
+
+
+def _tile_links(cfg: dict[str, Any], thread_id: str, link_items: list[str]) -> list[dict[str, str]]:
+    """Build a tile's links: its thread first, then safe http(s) URLs from the desk `Links` section."""
+    links: list[dict[str, str]] = []
+    tlink = _thread_link(cfg, thread_id)
+    if tlink:
+        links.append({"label": "Open thread", "href": tlink})
+    for l_item in link_items:
+        for u in URL_RE.findall(l_item):
+            u = u.rstrip(".,;)")
+            if SAFE_HREF_RE.match(u):
+                host = u.split("//", 1)[1].split("/", 1)[0]
+                links.append({"label": host, "href": u})
+    return links
+
+
+def _run_state(raw_run: Any) -> str:
+    """Collapse a raw thread status into `running`, `idle` or `unknown`."""
+    return (
+        "running"
+        if raw_run in ("running", "starting", "queued", "preparing")
+        else ("idle" if raw_run in ("idle", "completed", "failed", "interrupted", "cancelled") else "unknown")
+    )
+
+
+def _bot_tile(
+    row: dict[str, str],
+    *,
+    cfg: dict[str, Any],
+    state_dir: Path,
+    today: dt.date,
+    todo_re: re.Pattern[str],
+    closed_dec_ids: set[str],
+    queued: dict[str, list[str]],
+    bus_probes: dict[str, list[dict[str, Any]]],
+    by_folder: dict[str, Any],
+    st_map: dict[str, Any],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Build one worker bot's tile plus the owner to-dos it contributes."""
+    action_todos_raw: list[dict[str, Any]] = []
+    folder = row["folder"].lower()
+    desk_path = state_dir / "desk" / f"{folder}.md"
+    desk_txt = read_text(desk_path) if desk_path.is_file() else ""
+    sec = sections(desk_txt) if desk_txt else {}
+    desk_date, desk_stale = _desk_freshness(desk_txt, today)
+
+    open_items = [x for x in sec.get("Open requests", []) if not _plain(x).lower().startswith("none")]
+
+    def is_need(x: str) -> bool:
+        return bool(todo_re.match(x)) and not _references_only_closed_decisions(_plain(x), closed_dec_ids)
+
+    needs = [_parse_step(x, todo_re) for x in open_items if is_need(x)]
+    todos: list[dict[str, Any]] = [{"raw": x, "step": _parse_step(x, todo_re)} for x in open_items if is_need(x)]
+    other_open = [_plain(x) for x in open_items if not todo_re.match(x)]
+    recent = [x for x in sec.get("Last 7 days", []) if not NOISE_RE.search(x)]
+    latest = queued.get(row["name"], []) or queued.get(folder, [])
+
+    probe_line = _probe_line(bus_probes.get(folder, []))
+
+    latest_line = _plain(latest[-1]) if latest else (probe_line or (_plain(recent[-1]) if recent else "No report yet."))
+
+    links = _tile_links(cfg, row["threadId"], sec.get("Links", []))
+
+    bmeta = by_folder.get(folder, {})
+    raw_run = st_map.get(row["threadId"], bmeta.get("status", "unknown"))
+    run = _run_state(raw_run)
+    pend_req = int(bmeta.get("pendingRequests", 0))
+    failed_list = bmeta.get("failedTasks", [])
+    failed_cnt = len(failed_list)
+    if pend_req > 0 and not needs:
+        needs.append(
+            {
+                "do": f"Pending prompt in {row['name']} thread",
+                "detail": f"{pend_req} waiting request(s)",
+                "links": [],
+            }
+        )
+    if pend_req > 0:
+        todos.append(
+            {
+                "raw": f"pending prompt {row['name']}",
+                "always": True,
+                "step": {
+                    "do": f"Answer the waiting prompt in the {row['name']} thread",
+                    "detail": f"{pend_req} waiting request(s)",
+                    "links": [],
+                },
+            }
+        )
+    for n_item in needs:
+        item_links = list(n_item.get("links") or [])
+        action_todos_raw.append(
+            {
+                "do": n_item["do"],
+                "detail": n_item.get("detail") or "",
+                "sources": [row["name"]],
+                "links": item_links + links[:1],
+                "_matchHrefs": [lk["href"] for lk in item_links if lk.get("href")],
+            }
+        )
+    failed_titles = [str((f.get("title") if isinstance(f, dict) else f) or "untitled task") for f in failed_list]
+    state = "needs-you" if needs else run
+    tile = {
+        "id": folder,
+        "title": row["name"],
+        "failedTasks": failed_cnt,
+        "state": state,
+        "stateLabel": STATE_LABEL[state],
+        "run": run,
+        "latest": latest_line,
+        "fresh": bool(latest),
+        "needsYou": needs,
+        "open": other_open,
+        "deskUpdated": desk_date,
+        "deskStale": desk_stale,
+        "links": links,
+        "_todos": todos,
+        "_queued": latest,
+        "_failed": failed_titles,
+    }
+    return tile, action_todos_raw
+
+
+def _add_size_warnings(maintenance_lines: list[str], size_warnings: list[Any]) -> None:
+    """Append botd size warnings to the maintenance lines, skipping blanks and duplicates."""
+    for sw in size_warnings:
         sw_clean = _plain(str(sw))
         if sw_clean and sw_clean not in maintenance_lines:
             maintenance_lines.append(sw_clean)
 
+
+def _bot_tiles(
+    reg: list[dict[str, str]],
+    *,
+    rslug: str,
+    cfg: dict[str, Any],
+    state_dir: Path,
+    today: dt.date,
+    todo_re: re.Pattern[str],
+    closed_dec_ids: set[str],
+    queued: dict[str, list[str]],
+    bus_probes: dict[str, list[dict[str, Any]]],
+    by_folder: dict[str, Any],
+    st_map: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build a tile for every worker bot in registry order, with the owner to-dos they raise."""
     tiles: list[dict[str, Any]] = []
     action_todos_raw: list[dict[str, Any]] = []
     for row in reg:
         folder = row["folder"].lower()
         if folder == rslug:
             continue
-        desk_path = state_dir / "desk" / f"{folder}.md"
-        desk_txt = read_text(desk_path) if desk_path.is_file() else ""
-        sec = sections(desk_txt) if desk_txt else {}
-        desk_date = _desk_updated_date(desk_txt) if desk_txt else "?"
-        desk_stale = False
-        if desk_date != "?":
-            try:
-                dd = dt.date.fromisoformat(desk_date)
-                desk_stale = (today - dd).days > DESK_STALE_DAYS
-            except ValueError:
-                desk_stale = True
-
-        open_items = [x for x in sec.get("Open requests", []) if not _plain(x).lower().startswith("none")]
-
-        def is_need(x: str) -> bool:
-            return bool(todo_re.match(x)) and not _references_only_closed_decisions(_plain(x), closed_dec_ids)
-
-        needs = [_parse_step(x, todo_re) for x in open_items if is_need(x)]
-        todos: list[dict[str, Any]] = [{"raw": x, "step": _parse_step(x, todo_re)} for x in open_items if is_need(x)]
-        other_open = [_plain(x) for x in open_items if not todo_re.match(x)]
-        recent = [x for x in sec.get("Last 7 days", []) if not NOISE_RE.search(x)]
-        latest = queued.get(row["name"], []) or queued.get(folder, [])
-
-        probe_rows = bus_probes.get(folder, [])
-        probe_line = ""
-        if probe_rows:
-            newest_p = max(probe_rows, key=lambda x: str(x.get("last_run_at") or ""))
-            p_hhmm = str(newest_p.get("last_run_at") or "")[11:16]
-            probe_line = _plain(
-                f"probe {newest_p['probe_id']} ({newest_p['last_status']} {p_hhmm}): {newest_p['last_summary']}"
-            )
-
-        latest_line = (
-            _plain(latest[-1]) if latest else (probe_line or (_plain(recent[-1]) if recent else "No report yet."))
+        tile, bot_todos = _bot_tile(
+            row,
+            cfg=cfg,
+            state_dir=state_dir,
+            today=today,
+            todo_re=todo_re,
+            closed_dec_ids=closed_dec_ids,
+            queued=queued,
+            bus_probes=bus_probes,
+            by_folder=by_folder,
+            st_map=st_map,
         )
+        action_todos_raw.extend(bot_todos)
+        tiles.append(tile)
+    return tiles, action_todos_raw
 
-        links: list[dict[str, str]] = []
-        tlink = _thread_link(cfg, row["threadId"])
-        if tlink:
-            links.append({"label": "Open thread", "href": tlink})
-        for l_item in sec.get("Links", []):
-            for u in URL_RE.findall(l_item):
-                u = u.rstrip(".,;)")
-                if SAFE_HREF_RE.match(u):
-                    host = u.split("//", 1)[1].split("/", 1)[0]
-                    links.append({"label": host, "href": u})
 
-        bmeta = by_folder.get(folder, {})
-        raw_run = st_map.get(row["threadId"], bmeta.get("status", "unknown"))
-        run = (
-            "running"
-            if raw_run in ("running", "starting", "queued", "preparing")
-            else ("idle" if raw_run in ("idle", "completed", "failed", "interrupted", "cancelled") else "unknown")
-        )
-        pend_req = int(bmeta.get("pendingRequests", 0))
-        failed_list = bmeta.get("failedTasks", [])
-        failed_cnt = len(failed_list)
-        if pend_req > 0 and not needs:
-            needs.append(
-                {
-                    "do": f"Pending prompt in {row['name']} thread",
-                    "detail": f"{pend_req} waiting request(s)",
-                    "links": [],
-                }
-            )
-        if pend_req > 0:
-            todos.append(
-                {
-                    "raw": f"pending prompt {row['name']}",
-                    "always": True,
-                    "step": {
-                        "do": f"Answer the waiting prompt in the {row['name']} thread",
-                        "detail": f"{pend_req} waiting request(s)",
-                        "links": [],
-                    },
-                }
-            )
-        for n_item in needs:
-            item_links = list(n_item.get("links") or [])
-            action_todos_raw.append(
-                {
-                    "do": n_item["do"],
-                    "detail": n_item.get("detail") or "",
-                    "sources": [row["name"]],
-                    "links": item_links + links[:1],
-                    "_matchHrefs": [lk["href"] for lk in item_links if lk.get("href")],
-                }
-            )
-        failed_titles = [str((f.get("title") if isinstance(f, dict) else f) or "untitled task") for f in failed_list]
-        state = "needs-you" if needs else run
-        tiles.append(
-            {
-                "id": folder,
-                "title": row["name"],
-                "failedTasks": failed_cnt,
-                "state": state,
-                "stateLabel": STATE_LABEL[state],
-                "run": run,
-                "latest": latest_line,
-                "fresh": bool(latest),
-                "needsYou": needs,
-                "open": other_open,
-                "deskUpdated": desk_date,
-                "deskStale": desk_stale,
-                "links": links,
-                "_todos": todos,
-                "_queued": latest,
-                "_failed": failed_titles,
-            }
-        )
-
+def _sort_tiles(tiles: list[dict[str, Any]]) -> None:
+    """Order tiles in place: needs-you first, then failed, running, idle, unknown; fresh before stale."""
     order = {"needs-you": 0, "running": 2, "idle": 3, "unknown": 4}
     tiles.sort(
         key=lambda x: (
@@ -683,9 +749,9 @@ def build_model(
         )
     )
 
-    # Durable Workflows (read-only from botd-status.json)
-    raw_wf = botd_data.get("workflows")
-    wf_raw: dict[str, Any] = raw_wf if isinstance(raw_wf, dict) else {}
+
+def _workflow_asks(wf_raw: dict[str, Any], cfg: dict[str, Any], today: dt.date) -> list[dict[str, Any]]:
+    """Shape open workflow approval asks for display."""
     wf_asks: list[dict[str, Any]] = []
     for a in wf_raw.get("openAsks") or []:
         dl_iso = a.get("deadline") or ""
@@ -704,6 +770,11 @@ def build_model(
                 "href": _workflows_link(cfg, a.get("runId")) or "",
             }
         )
+    return wf_asks
+
+
+def _workflow_runs(wf_raw: dict[str, Any], cfg: dict[str, Any], today: dt.date) -> list[dict[str, Any]]:
+    """Shape the latest workflow runs with a status badge each."""
     wf_runs: list[dict[str, Any]] = []
     for w in wf_raw.get("latest") or []:
         st_w = str(w.get("status") or "unknown").lower()
@@ -728,9 +799,13 @@ def build_model(
                 "href": _workflows_link(cfg, w.get("runId")) or "",
             }
         )
+    return wf_runs
 
-    decs, dec_err = _load_decisions(r, cfg, folder_to_name, t)
 
+def _build_alerts(
+    botd_data: dict[str, Any], wf_raw: dict[str, Any], bus_err: str, dec_err: str
+) -> tuple[list[str], list[str]]:
+    """Collect alert lines and their stable seen-keys, in display order."""
     alerts: list[str] = []
     alert_keys: list[str] = []
     if botd_data.get("dbConnected") is not True:
@@ -769,6 +844,68 @@ def build_model(
         seen_p.add(pid)
         alerts.append(f"Probe {pid}: {_clip(fp.get('detail') or fp.get('status') or 'error', 80)}")
         alert_keys.append(f"Probe {pid}: {fp.get('status') or 'error'}")
+    return alerts, alert_keys
+
+
+def build_model(
+    root: Path | str,
+    *,
+    title: str = "t3po dashboard",
+    status_data: dict[str, Any] | None = None,
+    status_file: Path | None = None,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    r = Path(root)
+    cfg = load_config(r)
+    rslug = cfg_router_slug(cfg)
+    owner_name = str((cfg.get("owner") or {}).get("name") or "Owner").strip() or "Owner"
+    t = now if now is not None else now_local(cfg)
+    today = t.date()
+    todo_re = _todo_pattern(cfg)
+    state_dir = router_state_dir(r, cfg)
+
+    botd_data = _load_botd_data(state_dir, status_data, status_file)
+
+    reg = parse_registry(r / "registry.md")
+    by_folder = {str(b.get("folder") or "").lower(): b for b in botd_data.get("bots", [])}
+    st_map = botd_data.get("threadStatus") or {}
+    folder_to_name = {row["folder"].lower(): row["name"] for row in reg}
+    closed_dec_ids = dec_mod.closed_decision_ids(r)
+
+    # Unsent bus digest items & probe summaries
+    bus_digest_rows, bus_probes, bus_err = _read_bus_digest(r)
+
+    queued, system_queued, maintenance_lines, settled_names, bus_items_manifest = _route_bus_digest_rows(
+        bus_digest_rows, reg, rslug, folder_to_name
+    )
+
+    _add_size_warnings(maintenance_lines, botd_data.get("sizeWarnings") or [])
+
+    tiles, action_todos_raw = _bot_tiles(
+        reg,
+        rslug=rslug,
+        cfg=cfg,
+        state_dir=state_dir,
+        today=today,
+        todo_re=todo_re,
+        closed_dec_ids=closed_dec_ids,
+        queued=queued,
+        bus_probes=bus_probes,
+        by_folder=by_folder,
+        st_map=st_map,
+    )
+
+    _sort_tiles(tiles)
+
+    # Durable Workflows (read-only from botd-status.json)
+    raw_wf = botd_data.get("workflows")
+    wf_raw: dict[str, Any] = raw_wf if isinstance(raw_wf, dict) else {}
+    wf_asks = _workflow_asks(wf_raw, cfg, today)
+    wf_runs = _workflow_runs(wf_raw, cfg, today)
+
+    decs, dec_err = _load_decisions(r, cfg, folder_to_name, t)
+
+    alerts, alert_keys = _build_alerts(botd_data, wf_raw, bus_err, dec_err)
 
     return {
         "schema": "t3po-dashboard/v2",

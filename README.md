@@ -130,5 +130,8 @@ You can also install the CLI into an environment with `pip install -e ~/.t3po/en
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — Bus schema, admission gate, security model, and `config.json` reference
 - [`skills/t3po/SKILL.md`](skills/t3po/SKILL.md) — Optional agent skill wrapper
 
+## Development history
+t3po began as the bot tooling inside a private personal-automation workspace. It was extracted as this standalone, de-personalised engine on 2 December 2026, which is why the history starts with one large commit. All changes since then are made here, through pull requests.
+
 ## License
 MIT — see [`LICENSE`](LICENSE).

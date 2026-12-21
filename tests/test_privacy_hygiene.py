@@ -18,6 +18,7 @@ from _helpers import REPO_ROOT
 _GENERIC_FORBIDDEN: list[tuple[str, re.Pattern[str]]] = [
     ("hardcoded-win-users", re.compile(r"[A-Za-z]:\\Users\\[A-Za-z0-9._-]+", re.I)),
     ("hardcoded-win-python", re.compile(r"C:\\Python\d+", re.I)),
+    ("hardcoded-workspace-root", re.compile(r"C:[\\/]+OS[\\/]", re.I)),
     ("hardcoded-mac-user", re.compile(r"/Users/[A-Za-z0-9._-]+/")),
     ("hardcoded-linux-home", re.compile(r"/home/(?!user\b)[A-Za-z0-9._-]+/")),
     (

@@ -37,14 +37,15 @@ def main() -> int:
     expected = unittest.defaultTestLoader.discover(str(TESTS)).countTestCases()
     # Largest first, so a long file doesn't start last.
     files = sorted(TESTS.glob("test_*.py"), key=lambda p: p.stat().st_size, reverse=True)
-    total, failed = 0, []
+    total, failed, times = 0, [], []
     with ThreadPoolExecutor(os.cpu_count() or 2) as pool:
         for path, code, ran, seconds, output in pool.map(run, files):
             print(f"::group::{path.name}: {ran} tests in {seconds:.1f} s, exit {code}\n{output}\n::endgroup::")
             total += ran
+            times.append(f"{path.name} {seconds:.1f} s")
             if code:
                 failed.append(path.name)
-    print(f"{total} of {expected} tests ran")
+    print(f"{total} of {expected} tests ran, on {os.cpu_count()} CPUs: " + ", ".join(times))
     if failed:
         print("::error::Failed: " + ", ".join(failed))
     if total != expected:

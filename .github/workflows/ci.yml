@@ -60,7 +60,13 @@ jobs:
       - name: Byte-compile check
         run: python -I -m compileall -q src tests t3po_cli.py
 
+      # The tests write many small SQLite files. On Windows runners the default
+      # temp folder is on the slow C: drive; runner.temp is on the fast one.
       - name: Run stdlib test suite (including PII hygiene gate)
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          TMPDIR: ${{ runner.temp }}
         run: python .github/scripts/run_tests.py
 
       - name: Smoke test zero-install CLI entry point

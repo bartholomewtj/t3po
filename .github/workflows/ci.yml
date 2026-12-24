@@ -38,6 +38,10 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ["3.10", "3.12", "3.13"]
+        # GitHub often has few free macOS runners, so macOS gets only the oldest and newest.
+        exclude:
+          - os: macos-latest
+            python-version: "3.12"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:

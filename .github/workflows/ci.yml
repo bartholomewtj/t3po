@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -35,19 +39,29 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ["3.10", "3.12", "3.13"]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+      # setup-python downloads and installs 3.10 on macOS and Windows (25-45 s);
+      # uv unpacks a ready build. The environment is outside the checkout, with pip.
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
         with:
-          python-version: ${{ matrix.python-version }}
+          enable-cache: false
+
+      - name: Set up Python ${{ matrix.python-version }}
+        shell: bash
+        run: |
+          uv venv --seed --managed-python --python ${{ matrix.python-version }} "$RUNNER_TEMP/venv"
+          if [ "$RUNNER_OS" = Windows ]; then bin=Scripts; else bin=bin; fi
+          echo "$RUNNER_TEMP/venv/$bin" >> "$GITHUB_PATH"
 
       - name: Byte-compile check
         run: python -I -m compileall -q src tests t3po_cli.py
 
       - name: Run stdlib test suite (including PII hygiene gate)
-        run: python -m unittest discover -s tests -v
+        run: python .github/scripts/run_tests.py
 
       - name: Smoke test zero-install CLI entry point
         run: python -I t3po_cli.py preflight --json
